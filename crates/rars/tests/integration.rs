@@ -72,6 +72,7 @@ mod rar50_shared_block_windows;
 mod rar50_solid_filters;
 mod rar50_split_limits;
 mod rar50_write_order;
+mod rar7_dictionary_fit;
 mod rarvm_regressions;
 mod reader_32bit_lengths;
 mod reader_cancellation;

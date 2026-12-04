@@ -5374,7 +5374,8 @@ fn accepts_rar70_v1_dictionary_size() {
     let dir = scratch("accept-rar70-v1-dict-size");
     let source = dir.join("source.txt");
     let archive = dir.join("dict.rar");
-    let payload = b"rar70 v1 dictionary size accepted by cli\n".repeat(64);
+    // More than 128 KiB, so the writer keeps the 192 KiB dictionary it names.
+    let payload = b"rar70 v1 dictionary size accepted by cli\n".repeat(4096);
     fs::write(&source, &payload).unwrap();
 
     let create = rars()
