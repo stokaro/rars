@@ -3,6 +3,7 @@ use crate::password::{classify_rars_error, error_needs_password, prompt_password
 use crate::volumes::{infer_part_index, parse_rar3_rev_volume, path_has_extension};
 use crate::{resolve_password_args, CliError, CliResult};
 use rars::crc32::crc32;
+use rars::rar15_40::Rev3Volume;
 use rars::volume_name::{self, VolumeNaming};
 use rars::Error;
 use std::fs;
@@ -143,7 +144,7 @@ fn cmd_repair_rev3(paths: &[PathBuf]) -> CliResult<()> {
     for path in input_paths {
         let bytes = fs::read(path)?;
         if path_has_extension(path, "rev") {
-            let (recovery_index, rec_count, dat_count, payload) =
+            let (recovery_index, rec_count, dat_count, trailer) =
                 parse_rar3_rev_volume(Path::new(path), &bytes).ok_or_else(|| {
                     CliError::general(format!(
                         "failed to parse RAR 3 REV volume name '{}'",
@@ -156,7 +157,7 @@ fn cmd_repair_rev3(paths: &[PathBuf]) -> CliResult<()> {
             {
                 return Err("RAR 3 REV volume metadata differs across files".into());
             }
-            recovery_inputs.push((recovery_index, payload));
+            recovery_inputs.push((PathBuf::from(path), bytes, recovery_index, trailer));
         } else {
             data_inputs.push((PathBuf::from(path), bytes));
         }
@@ -170,11 +171,25 @@ fn cmd_repair_rev3(paths: &[PathBuf]) -> CliResult<()> {
             slots[index] = Some(bytes.as_slice());
         }
     }
-    let recovery: Vec<(usize, &[u8])> = recovery_inputs
+    // A volume with a trailer is read from it, and refused when its CRC32
+    // does not match; an old-style one takes the numbers from its name.
+    let recovery = recovery_inputs
         .iter()
-        .map(|(index, bytes)| (*index, bytes.as_slice()))
-        .collect();
-    rars::rar15_40::repair_rev3_volumes_to(&slots, recovery_count, &recovery, |index, bytes| {
+        .map(|(path, bytes, index, trailer)| {
+            if *trailer {
+                Rev3Volume::parse(bytes)
+            } else {
+                Rev3Volume::old_style(bytes, data_count, recovery_count, *index)
+            }
+            .map_err(|err| {
+                CliError::general(format!(
+                    "failed to repair RAR 3 REV volume set: {}: {err}",
+                    path.display()
+                ))
+            })
+        })
+        .collect::<CliResult<Vec<_>>>()?;
+    rars::rar15_40::repair_rev3_volumes_to(&slots, &recovery, u64::MAX, |index, bytes| {
         let path = repaired_volume_path(&out_dir, &data_inputs, index, data_count);
         rars::publish::write_file(&path, bytes)?;
         println!("repaired {}", path.display());
