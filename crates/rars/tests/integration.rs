@@ -44,6 +44,7 @@ mod legacy_name_fields;
 mod legacy_parallel_retention;
 mod legacy_recovery_record;
 mod legacy_streaming_volumes;
+mod legacy_unicode_names;
 mod legacy_volume_set_members;
 mod legacy_writer_cancellation;
 mod legacy_writer_errors;
