@@ -3,7 +3,8 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [master]
+    # arcforge is the branch ArcForge builds; see ARCFORGE.md.
+    branches: [master, arcforge]
   workflow_dispatch:
 
 permissions:
