@@ -2771,6 +2771,7 @@ mod tests {
             features: crate::FeatureSet::store_only(),
             compression_level: None,
             dictionary_size: None,
+            tuning: crate::CompressionTuning::RarLike,
         })
         .entries(
             [entry(b"filtered.bin", &data)
@@ -2804,6 +2805,7 @@ mod tests {
                 features: crate::FeatureSet::store_only(),
                 compression_level: None,
                 dictionary_size: None,
+                tuning: crate::CompressionTuning::RarLike,
             })
             .entries(
                 [entry(b"filtered.bin", &data)
