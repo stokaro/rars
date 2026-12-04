@@ -116,17 +116,18 @@ pub(crate) fn path_has_extension(path: &Path, extension: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
 }
 
+/// A RAR 3 recovery volume's place in its set, `(recovery_index,
+/// recovery_count, data_count)`, and whether it ends in a trailer: read from a
+/// trailer whose CRC32 matches, or else from an old-style `name_V_R_F.rev`.
 pub(crate) fn parse_rar3_rev_volume(
     path: &Path,
     bytes: &[u8],
-) -> Option<(usize, usize, usize, Vec<u8>)> {
+) -> Option<(usize, usize, usize, bool)> {
     if let Some((recovery_index, recovery_count, data_count)) = parse_rar3_new_style_rev(bytes) {
-        let mut payload = bytes[..bytes.len() - 7].to_vec();
-        payload.extend_from_slice(&[0; 7]);
-        return Some((recovery_index, recovery_count, data_count, payload));
+        return Some((recovery_index, recovery_count, data_count, true));
     }
     let (recovery_index, recovery_count, data_count) = parse_rar3_old_style_rev_name(path)?;
-    Some((recovery_index, recovery_count, data_count, bytes.to_vec()))
+    Some((recovery_index, recovery_count, data_count, false))
 }
 
 fn parse_rar3_new_style_rev(bytes: &[u8]) -> Option<(usize, usize, usize)> {
@@ -438,16 +439,15 @@ mod tests {
         bytes.extend_from_slice(&[3, 1, 1]);
         let crc = crc32(&bytes);
         bytes.extend_from_slice(&crc.to_le_bytes());
-        let (index, recovery, data, payload) =
-            parse_rar3_rev_volume(Path::new("unnamed.rev"), &bytes).unwrap();
-        assert_eq!((index, recovery, data), (1, 2, 4));
-        assert_eq!(&payload[..payload.len() - 7], b"recovery payload");
-        assert_eq!(&payload[payload.len() - 7..], &[0; 7]);
+        assert_eq!(
+            parse_rar3_rev_volume(Path::new("unnamed.rev"), &bytes).unwrap(),
+            (1, 2, 4, true)
+        );
         bytes[0] ^= 1;
         assert!(parse_rar3_rev_volume(Path::new("unnamed.rev"), &bytes).is_none());
         assert_eq!(
             parse_rar3_rev_volume(Path::new("set_4_2_1.rev"), &bytes).unwrap(),
-            (0, 2, 4, bytes)
+            (0, 2, 4, false)
         );
         assert!(parse_rar3_rev_volume(Path::new("unnamed.rev"), b"short").is_none());
         for (name, expected) in [
