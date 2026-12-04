@@ -234,7 +234,7 @@ fn unavailable_recovery_returns_a_typed_error_without_output() {
         }
     );
     let mut called = false;
-    let error = rars::rar15_40::repair_rev3_volumes_to(&[], 1, &[], |_, _| {
+    let error = rars::rar15_40::repair_rev3_volumes_to(&[], &[], u64::MAX, |_, _| {
         called = true;
         Ok(())
     })

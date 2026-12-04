@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rars::rar15_40::{repair_rev3_volumes_to, Archive};
+use rars::rar15_40::{repair_rev3_volumes_to, Archive, Rev3Volume};
 use rars::recovery::rar3::reconstruct_data_volumes;
 
 const MAX_ARCHIVE_SIZE: usize = 512 * 1024;
@@ -80,5 +80,14 @@ fuzz_target!(|data: &[u8]| {
         .map(|(index, bytes)| (*index, bytes.as_slice()))
         .collect();
     let _ = reconstruct_data_volumes(&data_refs, recovery_count, &recovery_refs);
-    let _ = repair_rev3_volumes_to(&data_refs, recovery_count, &recovery_refs, |_, _| Ok(()));
+    let data_count = data_refs.len();
+    let rev3: Vec<_> = recovery_refs
+        .iter()
+        .filter_map(|(index, bytes)| {
+            Rev3Volume::parse(bytes)
+                .or_else(|_| Rev3Volume::old_style(bytes, data_count, recovery_count, *index))
+                .ok()
+        })
+        .collect();
+    let _ = repair_rev3_volumes_to(&data_refs, &rev3, 1 << 26, |_, _| Ok(()));
 });
