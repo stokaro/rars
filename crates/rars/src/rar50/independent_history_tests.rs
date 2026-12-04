@@ -23,7 +23,13 @@ fn entry(name: &[u8], data: &[u8]) -> ArchiveEntry {
     )
 }
 fn archive(version: ArchiveVersion, filter: Option<FilterKind>) -> (Archive, Vec<u8>) {
-    let data = b"independent buffered dictionary filter member repeated bytes\n".repeat(64);
+    // A RAR 7 member gets more than 128 KiB, so it keeps its 192 KiB dictionary.
+    let lines = if version == ArchiveVersion::Rar70 {
+        2200
+    } else {
+        64
+    };
+    let data = b"independent buffered dictionary filter member repeated bytes\n".repeat(lines);
     let mut writer = Rar50Writer::new(
         WriterOptions::new(version, hashed())
             .with_compression_level(1)

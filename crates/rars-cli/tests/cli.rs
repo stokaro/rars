@@ -4260,11 +4260,12 @@ fn creates_archives_at_the_level_and_dictionary_asked_for() {
             extra: Some(|created| assert_compression_info(created, 0, 128 * 1024)),
             ..ROW
         },
+        // More than 128 KiB, so the writer keeps the 192 KiB dictionary it names.
         CreateCase {
             name: "rar70-dictionary-192k",
             flags: &["--format", "rar70", "--dict-size", "192k"],
             files: &[("source.txt", || {
-                b"rar70 v1 dictionary size accepted by cli\n".repeat(64)
+                b"rar70 v1 dictionary size accepted by cli\n".repeat(4096)
             })],
             info: &["algo=1", "dict=196608"],
             extra: Some(|created| assert_compression_info(created, 1, 192 * 1024)),
