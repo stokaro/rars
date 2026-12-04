@@ -2,6 +2,9 @@
 
 A Rust implementation of RAR.
 
+This is the `arcforge` branch: rars as ArcForge builds it, upstream master
+with ArcForge's modifications on top. See [ARCFORGE.md](ARCFORGE.md).
+
 * 🏠 [home](https://bitplane.net/dev/rust/rars)
 * 📦 [downloads](https://github.com/bitplane/rars/releases)
   * 🦀 [crates](https://crates.io/crates/rars)
