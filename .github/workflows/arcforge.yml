@@ -1,0 +1,72 @@
+name: ArcForge targets
+
+# The arcforge branch is the rars ArcForge builds. Its tests run on every
+# target ArcForge ships, natively, with the toolchain ArcForge pins. See
+# ARCFORGE.md.
+on:
+  push:
+    branches: [arcforge]
+  pull_request:
+    branches: [arcforge]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arcforge-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # ArcForge's rust-toolchain.toml.
+  ARCFORGE_TOOLCHAIN: 1.100.1
+
+jobs:
+  target:
+    name: rars on ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Git for Windows converts text files to CRLF on checkout, which would
+      # change the text fixtures the tests compare byte for byte.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install ArcForge's Rust toolchain
+        run: |
+          rustup toolchain install "$ARCFORGE_TOOLCHAIN-${{ matrix.target }}" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$ARCFORGE_TOOLCHAIN-${{ matrix.target }}" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arcforge-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/arcforge' }}
+      # Every feature ArcForge builds rars with, and the rest. The fast-test
+      # profile optimises rars and the crypto crates, which the tests spend
+      # their time in.
+      - name: Library tests
+        run: cargo test -p rars --all-features --locked --profile fast-test
+      - name: Library documentation tests
+        run: cargo test -p rars --all-features --locked --doc
