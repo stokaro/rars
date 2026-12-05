@@ -471,3 +471,20 @@ fn finders_with_different_windows_parse_alike_on_each_side_of_a_head_size() {
         assert_eq!(replay_with_history(&text[..start], &whole), text[start..]);
     }
 }
+
+#[test]
+fn a_deferred_literal_is_coded_alone_and_is_no_miss() {
+    // Past 128 misses a literal step covers more than one byte, but not
+    // one before a match the lookahead deferred to, however far ahead.
+    assert_eq!(literal_step(0, false, 100), (1, 1));
+    assert_eq!(literal_step(127, false, 100), (2, 128));
+    assert_eq!(literal_step(300, false, 100), (3, 301));
+    assert_eq!(literal_step(300, true, 100), (1, 0));
+    // Nor past the block's end.
+    assert_eq!(literal_step(5000, false, 2), (2, 5001));
+    assert_eq!(literal_step(5000, false, 1), (1, 5001));
+    // A lookahead of two still replays.
+    let text = words(50_000, 71);
+    let parsed = tokens(&text, 0, long_options(8).with_lazy_lookahead(2));
+    assert_eq!(replay(&parsed), text);
+}
