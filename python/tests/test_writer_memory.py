@@ -101,10 +101,10 @@ def test_a_small_workspace_budget_still_writes_readable_volumes(tmp_path, format
 
 
 def test_a_workspace_budget_too_small_for_one_job_is_refused():
-    resources = rars.WriterResources(max_workspace_bytes=16 << 20)
+    resources = rars.WriterResources(max_workspace_bytes=4 << 20)
     builder = rars.RarBuilder(version="rar50", level=3, resources=resources)
     builder.add_bytes(b"x" * 300000, "a")
-    with pytest.raises(rars.LimitExceeded, match="working memory"):
+    with pytest.raises(rars.LimitExceeded, match=r"needs at least \d+ bytes of working memory"):
         builder.to_bytes()
 
 

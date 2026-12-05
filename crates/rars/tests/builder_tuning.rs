@@ -255,7 +255,9 @@ fn the_rars_ladder_writes_what_it_wrote_before_the_move_to_upstream() {
 /// BLAKE2s of the archives the copy at ArcForge commit `b05f4eb` wrote with
 /// them, before it moved to upstream `52490c6c`. The BLAKE2s changed once
 /// since, when the main and end headers took the skip-if-unknown flag RAR
-/// gives them; the sizes and every other byte did not.
+/// gives them; the sizes and every other byte did not. Level 3's rows
+/// changed again when it took the lazy parse over twelve-byte chains, and
+/// its archives are 3% smaller; levels 4 and 5 still write what they wrote.
 #[test]
 fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
     let expected: Expected = &[
@@ -263,8 +265,8 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             3,
             false,
-            149361,
-            "41a984b5254213ab9bdba3374cdc81cb92a3991e7a73fbe28e3d0262e6be0b89",
+            144655,
+            "fa1ff154df78eead85be32a82e7199ba744b4cca38ebb15c2ee3875f162917a0",
         ),
         (
             ArchiveVersion::Rar50,
@@ -284,8 +286,8 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             3,
             true,
-            149288,
-            "3bba4f13e2f12f4891988d1e583ae41277921fdb43191e70d8b4defa0fe15311",
+            144580,
+            "114b1c732cff29411bd86d7c9438e6005b18114da80883328c7a7a15a6a26b7b",
         ),
         (
             ArchiveVersion::Rar50,
