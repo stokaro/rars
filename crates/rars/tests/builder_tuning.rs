@@ -255,7 +255,9 @@ fn the_rars_ladder_writes_what_it_wrote_before_the_move_to_upstream() {
 /// gives them; the sizes and every other byte did not. Level 3's rows
 /// changed again when it took the lazy parse over twelve-byte chains, and
 /// level 4's and 5's when 4 took it with more candidates and 5 a deeper tree
-/// search, which keeps each level smaller than the one below.
+/// search, which keeps each level smaller than the one below. Levels 3 and
+/// 4 moved by a few bytes when the long chains' heads came to follow the
+/// dictionary, since these members' dictionaries are under 2 MiB.
 #[test]
 fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
     let expected: Expected = &[
@@ -263,15 +265,15 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             3,
             false,
-            144655,
-            "3cffb219a554142849f46648fba51247960ae29b4d5a411d59c761b3737e1dbc",
+            144687,
+            "510b3a8e5f73edb4ebee7d013fdae1c078c2ed6f30ae0854db80d29455368a52",
         ),
         (
             ArchiveVersion::Rar50,
             4,
             false,
-            140712,
-            "111f3a33713f41c129f5ab20de053fcba865875f845624f64c59c9bc0f8f586e",
+            140757,
+            "bcce260e39c2044341075fc9187a14f6c7a9d016d70d51d62d80fa1822dd0b82",
         ),
         (
             ArchiveVersion::Rar50,
@@ -284,15 +286,15 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             3,
             true,
-            144580,
-            "75f31dbf5e6b5dd211c79bf58723408371ea26316c8df538ffb850f06cbf9eb2",
+            144606,
+            "fbed4cf42b4ebba939df2a9dc13fcc387d6e5c4b69c9a63231bffde79bd62849",
         ),
         (
             ArchiveVersion::Rar50,
             4,
             true,
-            140637,
-            "2533a106fdb9ccc9318b674c153c79617d7f44d689c0d3281251ae989f1482d1",
+            140667,
+            "ca2b03d264ca61bb7c1ee775b577198d6676b166ade8c3887d6ea371ef291559",
         ),
         (
             ArchiveVersion::Rar50,

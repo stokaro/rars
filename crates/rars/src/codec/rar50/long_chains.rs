@@ -22,6 +22,21 @@ pub(super) const LONG_KEY: usize = 12;
 
 type LongChains = match_finder::MatchFinder<LONG_KEY>;
 
+/// The fewest and most heads of the long chains, as bits.
+const LONG_HASH_BITS: std::ops::RangeInclusive<u32> = 10..=18;
+
+/// How many heads the long chains hang off, as bits: one per eight bytes of
+/// the dictionary, so that a small member does not fill a megabyte of heads
+/// it will never use, and 2^18 from a 2 MiB dictionary up. The dictionary,
+/// not the finder's window, decides it: a member's whole finder and a run's
+/// seeded one have different windows, and only finders with the same heads
+/// hang the same chains.
+fn long_hash_bits(options: EncodeOptions) -> u32 {
+    let dictionary = options.max_match_distance.max(1).next_power_of_two();
+    (dictionary.trailing_zeros().saturating_sub(3))
+        .clamp(*LONG_HASH_BITS.start(), *LONG_HASH_BITS.end())
+}
+
 /// How many four-byte candidates a search walks.
 const SHORT_WALK: usize = 8;
 
@@ -63,7 +78,11 @@ impl LazyFinder {
     ) -> Result<Self> {
         let short = Rar50MatchFinder::with_allowance(window, allowance)?;
         let long = if options.long_chains {
-            Some(LongChains::with_allowance(window, allowance)?)
+            Some(LongChains::with_hash_bits(
+                window,
+                long_hash_bits(options),
+                allowance,
+            )?)
         } else {
             None
         };
@@ -73,7 +92,7 @@ impl LazyFinder {
     /// What [`Self::with_allowance`] allocates.
     pub(super) fn bytes_for_window(window: usize, options: EncodeOptions) -> u64 {
         let long = if options.long_chains {
-            LongChains::bytes_for_window(window)
+            LongChains::bytes_with_hash_bits(window, long_hash_bits(options))
         } else {
             0
         };
