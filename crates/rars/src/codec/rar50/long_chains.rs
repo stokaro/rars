@@ -516,6 +516,18 @@ impl Search<'_> {
     }
 }
 
+/// How many literals to code where no match was taken, `left` bytes from
+/// the end, and the misses after them. A literal before a match the
+/// lookahead deferred to is no miss, and is coded alone so that the parse
+/// still reaches that match.
+fn literal_step(misses: usize, deferred: bool, left: usize) -> (usize, usize) {
+    if deferred {
+        return (1, 0);
+    }
+    let misses = misses + 1;
+    (1 + (misses >> MISS_SHIFT).min(left - 1), misses)
+}
+
 /// Puts every position from `*inserted` up to `to` into the chains.
 #[inline]
 fn insert_to(finder: &mut LazyFinder, input: &[u8], inserted: &mut usize, to: usize) {
@@ -574,6 +586,7 @@ pub(super) fn long_chain_tokens<T: From<EncodeToken>>(
             let chains = !noise.skips(input, pos);
             search.best(finder, pos, &state, &prices, chains)
         });
+        let mut deferred = false;
         let take = match current {
             Some(current)
                 if current.price < search.literals(&prices, pos, pos + current.length) =>
@@ -594,6 +607,7 @@ pub(super) fn long_chain_tokens<T: From<EncodeToken>>(
                         if let Some(next) = next {
                             if next.gain - excess > current.gain {
                                 take = None;
+                                deferred = true;
                                 if ahead == 1 {
                                     pending = Some(next);
                                 }
@@ -624,14 +638,8 @@ pub(super) fn long_chain_tokens<T: From<EncodeToken>>(
                 pos += length;
             }
             None => {
-                // A literal before a better match is no miss.
-                let skipped = if pending.is_some() {
-                    misses = 0;
-                    1
-                } else {
-                    misses += 1;
-                    1 + (misses >> MISS_SHIFT).min(end - pos - 1)
-                };
+                let skipped;
+                (skipped, misses) = literal_step(misses, deferred, end - pos);
                 for &byte in &input[pos..pos + skipped] {
                     prices.count_literal(byte);
                     tokens.push(T::from(EncodeToken::Literal(byte)))?;
