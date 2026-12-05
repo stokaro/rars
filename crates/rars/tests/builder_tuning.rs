@@ -259,7 +259,11 @@ fn the_rars_ladder_writes_what_it_wrote_before_the_move_to_upstream() {
 /// changed again when it took the lazy parse over twelve-byte chains, and
 /// its archives are 3% smaller, and moved by a few bytes when the long
 /// chains' heads came to follow the dictionary, since these members'
-/// dictionaries are under 2 MiB; levels 4 and 5 still write what they wrote.
+/// dictionaries are under 2 MiB. Its archive of members coded apart is back
+/// to what it wrote: every member it codes is text or x86-like code of few
+/// byte values, from 2 KiB to 4 MiB long, which level 3 parses by shortest
+/// path again. Its solid archive keeps the lazy parse. Levels 4 and 5 still
+/// write what they wrote.
 #[test]
 fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
     let expected: Expected = &[
@@ -267,8 +271,8 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             3,
             false,
-            144687,
-            "c8e89f955aeae02a6da872dcf91b5d0402a90d84e0181e1a28b1b31f6f069942",
+            149361,
+            "41a984b5254213ab9bdba3374cdc81cb92a3991e7a73fbe28e3d0262e6be0b89",
         ),
         (
             ArchiveVersion::Rar50,
