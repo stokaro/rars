@@ -813,6 +813,7 @@ mod tests {
                 .with_optimal_parse(true)
                 .with_long_chains(false)
                 .with_nice_match_length(32)
+                .with_lazy_lookahead(2)
                 .with_whole_member_shortest_path(None),
         );
         for size in [2049, 64 * 1024, 4 * MIB] {

@@ -1,6 +1,6 @@
 use super::plan::filter_search_bytes;
 use super::*;
-use crate::codec::rar50::EncodeOptions;
+use crate::codec::rar50::{EncodeOptions, ShortestPath};
 #[cfg(test)]
 use crate::codec::workspace::Allowance;
 use crate::codec::workspace::Buffer;
@@ -319,11 +319,16 @@ pub(super) fn tuned_encode_options(
         .with_tree_impatience(effort.impatience);
     options.max_match_candidates = effort.candidates;
     if effort.long_chains {
+        // The shortest path keeps the lookahead its filter screens took.
+        let shortest = ShortestPath {
+            nice_match_length: SHORTEST_PATH_NICE,
+            lazy_lookahead: options.lazy_lookahead,
+        };
         options = options
             .with_optimal_parse(false)
             .with_lazy_lookahead(1)
             .with_long_chains(true)
-            .with_whole_member_shortest_path(Some(SHORTEST_PATH_NICE));
+            .with_whole_member_shortest_path(Some(shortest));
     }
     Ok(options)
 }
@@ -1904,6 +1909,26 @@ mod tuning_tests {
                 options(level, CompressionTuning::RarLike),
                 encode_options_for_level(Some(level), DICTIONARY).unwrap()
             );
+        }
+    }
+
+    /// The shortest path level 3 keeps for some members is the parse it took
+    /// before it parsed lazily, in every setting, so those members pack as
+    /// they did then: even the lookahead of the lazy parse that screens their
+    /// filters.
+    #[test]
+    fn level_three_keeps_its_shortest_path_as_it_was() {
+        for dictionary in [128 << 10, DICTIONARY, 64 << 20] {
+            let lazy =
+                tuned_encode_options(Some(3), CompressionTuning::RarLike, dictionary).unwrap();
+            let mut before = encode_options_for_level(Some(3), dictionary)
+                .unwrap()
+                .with_nice_match_length(32)
+                .with_parse_passes(1)
+                .with_tree_impatience(2);
+            before.max_match_candidates = 8;
+            assert_eq!(lazy.shortest_path(), Some(before), "{dictionary}");
+            assert_eq!(lazy.lazy_lookahead, 1);
         }
     }
 
