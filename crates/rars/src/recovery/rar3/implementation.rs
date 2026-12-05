@@ -174,7 +174,7 @@ impl RSCoder8 {
     }
 
     /// Nibble tables let a SIMD shuffle do the bulk; a table built from them takes the tail.
-    fn accumulate_scaled(&self, destination: &mut [u8], source: &[u8], coefficient: u8) {
+    pub(crate) fn accumulate_scaled(&self, destination: &mut [u8], source: &[u8], coefficient: u8) {
         let destination = &mut destination[..source.len()];
         match coefficient {
             0 => {}
