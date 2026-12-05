@@ -26,6 +26,7 @@ mod builder_timestamps;
 mod builder_tuning;
 mod comment_options;
 mod crypto_api;
+mod encrypted_checksums;
 mod extract_settled;
 mod extract_to_dir;
 mod extract_with_volumes;
