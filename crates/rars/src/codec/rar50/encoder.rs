@@ -538,7 +538,8 @@ pub struct EncodeOptions {
     /// allows. At 1, a node that does not lengthen the longest match while it
     /// is shorter than six bytes counts as four of them. At 2, a node that
     /// does not share the position's first four bytes, a hash collision, also
-    /// ends the search.
+    /// ends the search. At 3 only a collision ends it, which spares machine
+    /// code most of a deep search and costs text and source code little.
     /// The search is quicker and finds fewer of the rarer matches. Hash
     /// chains ignore it.
     pub tree_impatience: u8,

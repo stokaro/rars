@@ -679,7 +679,7 @@ impl From<usize> for Cut {
     }
 }
 
-/// At impatience 1 and up, a node that does not lengthen the longest match
+/// At impatience 1 and 2, a node that does not lengthen the longest match
 /// while it is shorter than this counts as [`IMPATIENT_NODE`] nodes.
 const IMPATIENT_SHORT: usize = 6;
 const IMPATIENT_NODE: usize = 4;
@@ -1284,11 +1284,12 @@ impl TreeMatchFinder {
                 }
             } else if cut.impatience > 0 {
                 // The node did not lengthen the match. An impatient descent
-                // counts it as several while the match is still short, and a
-                // hash collision, sharing fewer than four bytes, as its last.
+                // counts it as several while the match is still short (at 1
+                // and 2), and a hash collision, sharing fewer than four
+                // bytes, as its last (at 2 and 3).
                 // It ends as a spent budget ends it, so a seeded tree still
                 // holds what the parse built.
-                if longest < IMPATIENT_SHORT {
+                if longest < IMPATIENT_SHORT && cut.impatience < 3 {
                     budget = budget.saturating_sub(IMPATIENT_NODE - 1);
                 }
                 if cut.impatience > 1 && len < Self::MIN_MATCH {
@@ -2451,6 +2452,24 @@ mod tests {
     }
 
     #[test]
+    fn a_collision_ends_the_descent_at_impatience_3_without_counting_short_nodes() {
+        let input = collision_before_a_match();
+        assert!(tree_matches_at_every_position(&input, Cut::new(12, 3))[24].is_empty());
+        // Where no collision lies on the path, a node that leaves the match
+        // short counts as one node, as at impatience 0: two decoys sharing
+        // four bytes stand between the last position and its match.
+        let plain = b"abcdefgh0123abcdXYZW4567abcdQRST89ababcdefghmnop".to_vec();
+        let at = plain.len() - 12;
+        let patient = tree_matches_at_every_position(&plain, 3);
+        assert!(patient[at].contains(&(8, 36)), "{:?}", patient[at]);
+        assert_eq!(
+            tree_matches_at_every_position(&plain, Cut::new(3, 3)),
+            patient
+        );
+        assert!(!tree_matches_at_every_position(&plain, Cut::new(3, 1))[at].contains(&(8, 36)));
+    }
+
+    #[test]
     fn the_tree_drops_candidates_outside_its_window() {
         let input = vec![b'x'; 4096];
         let mut finder = TreeMatchFinder::new(64);
@@ -2631,7 +2650,7 @@ mod tests {
     #[test]
     #[cfg(all(feature = "write", feature = "parallel"))]
     fn a_seed_tree_hands_each_run_the_tree_it_would_have_seeded() {
-        for impatience in 0..=2 {
+        for impatience in 0..=3 {
             a_seed_tree_hands_each_run_its_tree_at(Cut::new(12, impatience));
         }
     }
