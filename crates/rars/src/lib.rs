@@ -127,6 +127,8 @@ mod repair_fallback;
 mod rewrite;
 #[cfg(feature = "write")]
 mod rewrite_plan;
+#[cfg(feature = "recovery")]
+pub mod volume_recovery;
 #[cfg(feature = "write")]
 pub use rewrite_plan::{rewrite_payload_bytes, RewritePayload};
 #[cfg(feature = "write")]

@@ -174,7 +174,7 @@ impl RSCoder8 {
     }
 
     /// One table per call replaces a log and exp lookup for every byte.
-    fn accumulate_scaled(&self, destination: &mut [u8], source: &[u8], coefficient: u8) {
+    pub(crate) fn accumulate_scaled(&self, destination: &mut [u8], source: &[u8], coefficient: u8) {
         let destination = &mut destination[..source.len()];
         match coefficient {
             0 => {}

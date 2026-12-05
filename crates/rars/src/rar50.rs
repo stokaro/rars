@@ -48,7 +48,7 @@ const HEAD_FILE: u64 = 2;
 const HEAD_SERVICE: u64 = 3;
 const HEAD_CRYPT: u64 = 4;
 const HEAD_END: u64 = 5;
-const REV5_SIGNATURE: &[u8] = b"Rar!\x1aRev";
+pub(crate) const REV5_SIGNATURE: &[u8] = b"Rar!\x1aRev";
 
 const HFL_EXTRA: u64 = 0x0001;
 const HFL_DATA: u64 = 0x0002;
@@ -1491,6 +1491,15 @@ impl Rev5VolumeMeta {
     }
 
     fn parse_with_payload_range(input: &[u8]) -> Result<(Self, Range<usize>)> {
+        let (meta, header_end) = Self::parse_header(input, input.len() as u64)?;
+        Ok((meta, header_end..input.len()))
+    }
+
+    /// Reads the header of a recovery volume of `file_len` bytes from
+    /// `input`, its first bytes, which hold at least the whole header.
+    /// Returns where the recovery data starts; `payload_size` is the rest of
+    /// the file.
+    pub(crate) fn parse_header(input: &[u8], file_len: u64) -> Result<(Self, usize)> {
         if !input.starts_with(REV5_SIGNATURE) {
             return Err(Error::UnsupportedSignature);
         }
@@ -1505,7 +1514,7 @@ impl Rev5VolumeMeta {
         }
         // The header-size limit above keeps this sum within usize even on 32-bit hosts.
         let header_end = 16 + header_size;
-        if header_end > input.len() {
+        if header_end > input.len() || header_end as u64 > file_len {
             return Err(Error::TooShort);
         }
         let actual_header_crc = crc32(&input[12..header_end]);
@@ -1570,10 +1579,10 @@ impl Rev5VolumeMeta {
                 recovery_count,
                 recovery_number: recovery_number as u16,
                 payload_crc32,
-                payload_size: (input.len() - header_end) as u64,
+                payload_size: file_len - header_end as u64,
                 data_volumes,
             },
-            header_end..input.len(),
+            header_end,
         ))
     }
 }

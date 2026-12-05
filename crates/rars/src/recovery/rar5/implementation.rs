@@ -751,7 +751,7 @@ impl ParityRows<'_> {
 ///
 /// A trailing odd byte is treated as the low half of a word whose high half is
 /// the zero padding every shard carries.
-fn accumulate_scaled(destination: &mut [u8], source: &[u8], coefficient: u16) {
+pub(crate) fn accumulate_scaled(destination: &mut [u8], source: &[u8], coefficient: u16) {
     if coefficient == 0 {
         return;
     }
@@ -2003,6 +2003,21 @@ fn fold_inverse(
         }
     }
     Ok(())
+}
+
+/// The coefficient recovery row `row` gives data shard `column` of
+/// `data_count`, as the recovery record and RAR 5 recovery volumes use it.
+pub(crate) fn rev_coefficient(data_count: usize, row: usize, column: usize) -> Result<u16> {
+    recovery_coefficient(shared_gf16(), data_count, row, column)
+}
+
+/// The inverse of a square matrix over GF(2^16).
+pub(crate) fn invert_matrix(matrix: &[Vec<u16>]) -> Result<Vec<Vec<u16>>> {
+    invert_linear_system_matrix_with_control(
+        shared_gf16(),
+        matrix,
+        &crate::read_control::ReadControl::default(),
+    )
 }
 
 fn recovery_coefficient(gf: &Gf16, data_count: usize, row: usize, column: usize) -> Result<u16> {

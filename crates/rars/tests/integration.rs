@@ -107,6 +107,7 @@ mod truncated_volumes;
 mod unsafe_code_policy;
 mod volume_member_access;
 mod volume_names;
+mod volume_recovery;
 mod volume_set_order;
 mod volume_size_ceiling;
 mod walk_volumes;
