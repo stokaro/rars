@@ -14,7 +14,7 @@ use crate::crypto::rar50::{Rar50Keys, WRITE_KDF_COUNT_LOG};
 use crate::rar50::framing::{checked_image_len, image_size_error, HeaderImage, HeaderScratch};
 use crate::rar50::{
     FHEXTRA_CRYPT, FHEXTRA_HASH, FHEXTRA_SUBDATA, FHFL_CRC32, FHFL_DIRECTORY, FHFL_MTIME,
-    HEAD_CRYPT, HEAD_END, HEAD_MAIN, HFL_EXTRA, MHEXTRA_ARCHIVE_METADATA,
+    HEAD_CRYPT, HEAD_END, HEAD_MAIN, HFL_EXTRA, HFL_SKIP_IF_UNKNOWN, MHEXTRA_ARCHIVE_METADATA,
     MHEXTRA_ARCHIVE_METADATA_NAME, MHEXTRA_ARCHIVE_METADATA_TIME, MHEXTRA_LOCATOR,
     MHEXTRA_LOCATOR_QUICK_OPEN, MHEXTRA_LOCATOR_RECOVERY,
 };
@@ -508,7 +508,7 @@ fn archive_header_block(
     keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<Bytes> {
-    let flags = if extra.is_empty() { 0 } else { HFL_EXTRA };
+    let flags = archive_header_flags(extra);
     if let Some(keys) = keys {
         return HeaderImage::new(header_type, flags, None, type_specific, extra)?.render_with_iv(
             Some(&keys.keys),
@@ -529,6 +529,14 @@ fn archive_header_block(
         resources,
     )?;
     Ok(out)
+}
+
+/// RAR marks its main, Quick Open, recovery record and end headers to be
+/// skipped by a reader that does not know them; ArcForge's archives carry
+/// the same flags, so RAR's repair and update keep their bytes. These are
+/// the flags of a main or end header with `extra`, as RAR writes them.
+pub(crate) fn archive_header_flags(extra: &[u8]) -> u64 {
+    HFL_SKIP_IF_UNKNOWN | if extra.is_empty() { 0 } else { HFL_EXTRA }
 }
 
 /// The IV is drawn early when the header is rendered after the members.
