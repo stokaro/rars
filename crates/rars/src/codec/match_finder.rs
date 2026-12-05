@@ -150,8 +150,9 @@ impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
         Self::bytes_with_hash_bits(window, Self::HASH_BITS)
     }
 
+    /// What [`MatchFinder::with_hash_bits`] allocates.
     #[cfg(feature = "write")]
-    fn bytes_with_hash_bits(window: usize, hash_bits: u32) -> u64 {
+    pub(crate) fn bytes_with_hash_bits(window: usize, hash_bits: u32) -> u64 {
         let links = window
             .max(1)
             .checked_next_power_of_two()
@@ -195,6 +196,7 @@ impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
         // The lazy parse's long chains (see `EncodeOptions::long_chains`):
         // a key this long is rarer than a four-byte one, so a bucket shared
         // with unrelated strings costs a walk more of its few candidates.
+        // The parse sizes them by its dictionary, up to this.
         12 => 18,
         _ => panic!("match finder supports MIN_MATCH of 3, 4, 6, 12 or 32"),
     };
@@ -208,6 +210,19 @@ impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
     /// rejects a match that is merely too far away.
     pub(crate) fn with_allowance(window: usize, allowance: &Allowance) -> Result<Self> {
         Self::build(window, Self::HASH_BITS, allowance)
+    }
+
+    /// A finder like [`Self::with_allowance`] with `1 << hash_bits` heads.
+    /// Two finders hang the same chains only where they have the same
+    /// heads, so the bits must not follow anything that differs between
+    /// finders for the same data, such as their windows.
+    #[cfg(feature = "write")]
+    pub(crate) fn with_hash_bits(
+        window: usize,
+        hash_bits: u32,
+        allowance: &Allowance,
+    ) -> Result<Self> {
+        Self::build(window, hash_bits, allowance)
     }
 
     fn build(window: usize, hash_bits: u32, allowance: &Allowance) -> Result<Self> {

@@ -164,7 +164,10 @@ fn the_finder_counts_the_long_chains_only_when_asked() {
     let short = LazyFinder::bytes_for_window(window, EncodeOptions::new(8));
     let long = LazyFinder::bytes_for_window(window, long_options(8));
     assert_eq!(short, Rar50MatchFinder::bytes_for_window(window));
-    assert_eq!(long, short + LongChains::bytes_for_window(window));
+    assert_eq!(
+        long,
+        short + LongChains::bytes_with_hash_bits(window, long_hash_bits(long_options(8)))
+    );
     let allowance = Allowance::default();
     let finder = LazyFinder::with_allowance(window, EncodeOptions::new(8), &allowance).unwrap();
     assert!(finder.long.is_none());
@@ -402,4 +405,69 @@ fn the_parse_reports_progress_and_stops_when_cancelled() {
         reports.len() >= 2 && *reports.last().unwrap() >= 1 << 20,
         "{reports:?}"
     );
+}
+
+#[test]
+fn a_small_dictionary_fills_few_long_heads() {
+    let small = long_options(8).with_max_match_distance(128 * 1024);
+    assert_eq!(long_hash_bits(small), 14);
+    assert_eq!(
+        long_hash_bits(long_options(8).with_max_match_distance(1024)),
+        10
+    );
+    for dictionary in [2 << 20, 4 << 20, 8 << 20, 1 << 30] {
+        let options = long_options(8).with_max_match_distance(dictionary);
+        assert_eq!(long_hash_bits(options), 18, "{dictionary}");
+    }
+    // What a 300-byte member's finder charges, its short chains aside.
+    let allowance = Allowance::limited(u64::MAX);
+    let finder = LazyFinder::with_allowance(512, small, &allowance).unwrap();
+    let short = Rar50MatchFinder::bytes_for_window(512);
+    assert!(
+        allowance.used() <= short + 80 * 1024,
+        "{}",
+        allowance.used()
+    );
+    assert_eq!(allowance.used(), LazyFinder::bytes_for_window(512, small));
+    drop(finder);
+}
+
+/// The tokens of `text[start..]` parsed by a finder over `window` with
+/// `text[..start]` put in as history, as a member's whole finder and a run's
+/// seeded one each do with their own windows.
+fn tokens_with_window(
+    text: &[u8],
+    start: usize,
+    window: usize,
+    options: EncodeOptions,
+) -> Vec<EncodeToken> {
+    let allowance = Allowance::default();
+    let mut finder = LazyFinder::with_allowance(window, options, &allowance).unwrap();
+    finder.insert_run(text, 0..start);
+    let tokens: Buffer<EncodeToken> = long_chain_tokens(
+        text,
+        start..text.len(),
+        &mut finder,
+        options,
+        DISTANCE_TABLE_SIZE_50,
+        None,
+        &allowance,
+    )
+    .unwrap();
+    tokens.to_vec()
+}
+
+#[test]
+fn finders_with_different_windows_parse_alike_on_each_side_of_a_head_size() {
+    let text = words(96 * 1024, 61);
+    let start = 64 * 1024;
+    // From the fewest heads through the steps around them; the windows are
+    // a whole member's and a run's with its dictionary of history.
+    for dictionary in [8 << 10, 16 << 10, 32 << 10, 64 << 10] {
+        let options = long_options(8).with_max_match_distance(dictionary);
+        let whole = tokens_with_window(&text, start, text.len(), options);
+        let run = tokens_with_window(&text, start, dictionary + text.len() - start, options);
+        assert_eq!(whole, run, "dictionary {dictionary}");
+        assert_eq!(replay_with_history(&text[..start], &whole), text[start..]);
+    }
 }
