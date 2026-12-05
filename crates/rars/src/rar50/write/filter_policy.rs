@@ -304,10 +304,16 @@ pub(super) fn tuned_encode_options(
         options = options
             .with_optimal_parse(false)
             .with_lazy_lookahead(1)
-            .with_long_chains(true);
+            .with_long_chains(true)
+            .with_whole_member_shortest_path(Some(SHORTEST_PATH_NICE));
     }
     Ok(options)
 }
+
+/// The nice length of the shortest-path parse `-m3` keeps for most whole
+/// members from 2 KiB to 4 MiB: the one the level searched with before it
+/// parsed lazily, so those members pack as they did then.
+const SHORTEST_PATH_NICE: usize = 32;
 
 /// How hard a rar-like level searches, and with which parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,7 +343,12 @@ struct RarLikeEffort {
 /// it codes, and skips the long chains in blocks whose bytes are near uniform.
 /// It packs word text about 2.5% smaller than RAR's `-m3` in about its time,
 /// but Rust sources and Markdown about 8% larger, as the shortest-path parse
-/// did.
+/// did. A whole member longer than 2 KiB and no longer than 4 MiB keeps the
+/// shortest path, searched as before: text, which the lazy parse packs
+/// larger there, and machine code past 128 KiB, which it parses slower (see
+/// [`EncodeOptions::for_whole_member`]). So does a longer member that does
+/// not read as text, which the lazy parse codes slower in its runs than the
+/// shortest path does whole or in runs (see `members_by_shortest_path`).
 ///
 /// `-m4` and `-m5` keep the shortest-path parse, which prices once, or twice
 /// at `-m5`, with flat prices on the first pass, and searches a tree that
