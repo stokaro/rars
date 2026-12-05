@@ -176,7 +176,7 @@ fn main_header_len(
     }
     let header = block_header_image(
         HEAD_MAIN,
-        if extra.is_empty() { 0 } else { HFL_EXTRA },
+        super::headers::main_header_flags(extra),
         None,
         &specific,
         extra,
