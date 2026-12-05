@@ -58,7 +58,7 @@ const HFL_SPLIT_AFTER: u64 = 0x0010;
 /// Asks an updater to drop the block if it does not know the type. RAR sets
 /// it on its main, quick-open, recovery and end headers; it carries no data,
 /// and a rewrite that regenerates those headers loses nothing by clearing it.
-#[cfg(feature = "write")]
+#[cfg(any(feature = "write", feature = "recovery"))]
 pub(crate) const HFL_SKIP_IF_UNKNOWN: u64 = 0x0004;
 
 /// Set on the end-of-archive block of every volume that is not the last, so a
@@ -1929,7 +1929,7 @@ pub(crate) fn recovery_end_header(
     };
     let mut specific = framing::HeaderScratch::<10>::new();
     specific.vint(end_flags);
-    let image = framing::HeaderImage::new(HEAD_END, 0, None, &specific, &[])?;
+    let image = framing::HeaderImage::new(HEAD_END, HFL_SKIP_IF_UNKNOWN, None, &specific, &[])?;
     let mut end = vec![0; image.image_len(keys.is_some(), 0)?];
     image.render_into_with_iv(keys.as_ref(), None, &[], &mut end)?;
     Ok(end)
