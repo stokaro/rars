@@ -488,3 +488,39 @@ fn a_deferred_literal_is_coded_alone_and_is_no_miss() {
     let parsed = tokens(&text, 0, long_options(8).with_lazy_lookahead(2));
     assert_eq!(replay(&parsed), text);
 }
+
+/// Members of a few hundred bytes code too few tokens to reach a pricing
+/// made for long blocks, so their parse would run on the priors alone and
+/// pack larger than the shortest path over a tree that level 3 used to take.
+#[test]
+fn short_members_pack_no_larger_than_the_shortest_path() {
+    let optimal = EncodeOptions::new(8)
+        .with_lazy_matching(true)
+        .with_optimal_parse(true)
+        .with_nice_match_length(32)
+        .with_parse_passes(1)
+        .with_tree_impatience(2)
+        .with_max_match_distance(128 << 10);
+    let text = words(300 * 400, 37);
+    let (mut lazy, mut shortest) = (0, 0);
+    for member in text.chunks(300) {
+        lazy += round_trip(member, long_options(8));
+        shortest += round_trip(member, optimal);
+    }
+    assert!(lazy <= shortest, "{lazy} > {shortest}");
+}
+
+#[test]
+fn a_short_block_prices_from_its_own_choices_sooner() {
+    for (len, first) in [
+        (0, 16),
+        (300, 16),
+        (1024, 32),
+        (4096, 128),
+        (8192, 256),
+        (1 << 20, 256),
+    ] {
+        let prices = Prices::new(&vec![b'a'; len]);
+        assert_eq!(prices.reprice_at, first, "{len} bytes");
+    }
+}

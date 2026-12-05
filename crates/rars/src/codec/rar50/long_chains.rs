@@ -149,8 +149,23 @@ fn log2_16(value: u32) -> Price {
 /// Tokens before a block first prices from its own choices.
 const FIRST_REPRICE: u32 = 256;
 
+/// A shorter block first prices sooner, after a token for every this many of
+/// its bytes, but not before [`FIRST_REPRICE_SHORT`] tokens. A member of a few
+/// hundred bytes codes a hundred tokens or so, and would otherwise be parsed
+/// on the priors alone.
+const BYTES_PER_FIRST_TOKEN: usize = 32;
+const FIRST_REPRICE_SHORT: u32 = 16;
+
+/// The tokens before a block of `len` bytes first prices from its own
+/// choices: [`FIRST_REPRICE`] for every block of 8 KiB and longer.
+fn first_reprice(len: usize) -> u32 {
+    u32::try_from(len / BYTES_PER_FIRST_TOKEN)
+        .unwrap_or(u32::MAX)
+        .clamp(FIRST_REPRICE_SHORT, FIRST_REPRICE)
+}
+
 /// The most tokens between two pricings. In between, the gap doubles from
-/// [`FIRST_REPRICE`].
+/// the first.
 const MAX_REPRICE_GAP: u32 = 4096;
 
 /// What a byte is taken to cost before a block has chosen anything.
@@ -185,6 +200,8 @@ struct Prices {
     rate: Price,
     tokens: u32,
     reprice_at: u32,
+    /// The tokens before the first pricing, and the shortest gap after it.
+    first_reprice: u32,
 }
 
 impl Prices {
@@ -201,7 +218,7 @@ impl Prices {
             }
         }
         // Guesses for the first tokens, which the block's own counts replace
-        // after [`FIRST_REPRICE`] of them: matches are rarer than common
+        // after [`first_reprice`] of them: matches are rarer than common
         // bytes, the nearer repeats commoner than the further ones, and the
         // longer length slots rarer than the shorter.
         main_price[257] = 5 * ONE_BIT;
@@ -224,7 +241,8 @@ impl Prices {
             covered: 256 << RATE_SHIFT,
             rate: RATE_PRIOR,
             tokens: 0,
-            reprice_at: FIRST_REPRICE,
+            reprice_at: first_reprice(block.len()),
+            first_reprice: first_reprice(block.len()),
         };
         prices.average_literal();
         prices
@@ -259,7 +277,7 @@ impl Prices {
     fn counted(&mut self) {
         self.tokens += 1;
         if self.tokens >= self.reprice_at {
-            self.reprice_at = self.tokens + self.tokens.clamp(FIRST_REPRICE, MAX_REPRICE_GAP);
+            self.reprice_at = self.tokens + self.tokens.clamp(self.first_reprice, MAX_REPRICE_GAP);
             Self::reprice(&self.main, &mut self.main_price);
             Self::reprice(&self.distance, &mut self.distance_price);
             Self::reprice(&self.length, &mut self.length_price);
