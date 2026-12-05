@@ -181,7 +181,9 @@ fn check_ladder(tuning: CompressionTuning, expected: Expected) {
 /// kept as `CompressionTuning::Rars`. These are the sizes and BLAKE2s of the
 /// archives ArcForge's copy wrote with it before it moved to upstream
 /// `52490c6c` (the copy at ArcForge commit `b05f4eb`), so the ladder still
-/// writes exactly what it wrote then.
+/// writes exactly what it wrote then. The BLAKE2s changed once since, when
+/// the main and end headers took the skip-if-unknown flag RAR gives them;
+/// the sizes and every other byte did not.
 #[test]
 fn the_rars_ladder_writes_what_it_wrote_before_the_move_to_upstream() {
     let expected: Expected = &[
@@ -190,56 +192,56 @@ fn the_rars_ladder_writes_what_it_wrote_before_the_move_to_upstream() {
             3,
             false,
             133195,
-            "570deb2f1d5abc02f4dea20839502aac9b22ff0e016048934b2024cf504c7727",
+            "be726e3d6c743152272658527963d081fa15f856e4664c0e67ebd857130e1331",
         ),
         (
             ArchiveVersion::Rar50,
             4,
             false,
             132549,
-            "34880a6f6b1536c03548d379d0699953a990e99ffd1a63fec20f0182246f6abd",
+            "99bcf415c8f3b6bc99fbc8d2510dc7672f9c42a266dff8ca688365b475d99ab0",
         ),
         (
             ArchiveVersion::Rar50,
             5,
             false,
             132437,
-            "78ead37479ffdda7e96b8fad891334876917cbf85711104a350c5ae524b6e718",
+            "07a7f4d48a1d10e7e64a31a2d10be37bba2daf39254a30a8f57e50fa48fb46df",
         ),
         (
             ArchiveVersion::Rar50,
             3,
             true,
             133122,
-            "58a276046e093dc520f7cf0cfc8bc504af4c04714b4e602b5838ea7c1f8e5060",
+            "1738002dc4b6dec43fc3a4eb2ea82e4056a2f3461710fcd37ba942e5f91d07f0",
         ),
         (
             ArchiveVersion::Rar50,
             4,
             true,
             132476,
-            "94f55371c59cef026deb774be8b6695a39f4ebd92567f18b618f32df597aa447",
+            "3eb15170bc6bde26908809f4cd1d793ee807b1fbd6cdebaa4a7903d0202b7e4c",
         ),
         (
             ArchiveVersion::Rar50,
             5,
             true,
             132364,
-            "ab3e6e704fb3ef6a98b61ba67eedfe493f9a3e33454ec090e8529ffa5590d3fa",
+            "b0fe2847c0ac8c216359347205c76ed9e76a0f2becbbd8727037cda5454a280a",
         ),
         (
             ArchiveVersion::Rar70,
             3,
             false,
             133195,
-            "570deb2f1d5abc02f4dea20839502aac9b22ff0e016048934b2024cf504c7727",
+            "be726e3d6c743152272658527963d081fa15f856e4664c0e67ebd857130e1331",
         ),
         (
             ArchiveVersion::Rar70,
             5,
             true,
             132364,
-            "ab3e6e704fb3ef6a98b61ba67eedfe493f9a3e33454ec090e8529ffa5590d3fa",
+            "b0fe2847c0ac8c216359347205c76ed9e76a0f2becbbd8727037cda5454a280a",
         ),
     ];
     check_ladder(CompressionTuning::Rars, expected);
@@ -248,7 +250,9 @@ fn the_rars_ladder_writes_what_it_wrote_before_the_move_to_upstream() {
 /// The rar-like levels 3 to 5 search with the settings ArcForge measured
 /// against RAR 7.23 (#403), on upstream's ladder. These are the sizes and
 /// BLAKE2s of the archives the copy at ArcForge commit `b05f4eb` wrote with
-/// them, before it moved to upstream `52490c6c`.
+/// them, before it moved to upstream `52490c6c`. The BLAKE2s changed once
+/// since, when the main and end headers took the skip-if-unknown flag RAR
+/// gives them; the sizes and every other byte did not.
 #[test]
 fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
     let expected: Expected = &[
@@ -257,42 +261,42 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             3,
             false,
             149361,
-            "e46e6eae6b386e43d418acea179b3fbbaf510407db413ea0277fa743e6a57c02",
+            "9ae27b9003559c99fb9a6d59a2fef70ce34900edf19fdb15cb2b6ccfb1925608",
         ),
         (
             ArchiveVersion::Rar50,
             4,
             false,
             142506,
-            "8e302ff1d9ae7fd8e1830d3d482e9b98ffc0efdfd580148dae3dbecf64ab969a",
+            "223f64a627f9d473824630fc5c0ff3311f0bf26f44486f0279c86f46166668a3",
         ),
         (
             ArchiveVersion::Rar50,
             5,
             false,
             140003,
-            "dc38c8ebd8c3c3acd759f31cc27e1c986b601a82e047629c27986788f8a97d80",
+            "397f602f58635c13c9fa61048e56ba482812bf4592861663f3df25d7daee7eaa",
         ),
         (
             ArchiveVersion::Rar50,
             3,
             true,
             149288,
-            "a8db8a8896d78a11f1a6e51d36183b0017fa00b24c2252b610025dc85f81d513",
+            "777c99f44ff2f366e143b295cc34e21f3e855ba7b063690c4da51b1ca33188f1",
         ),
         (
             ArchiveVersion::Rar50,
             4,
             true,
             142433,
-            "ced23036985a44395355e877de46efd5aa65500ad6c52a63423c14fa9db6f7f1",
+            "28c6d9abb17c0685fb39b5779d2eac7da3a96646dc5097ea61e6685b78fe7f84",
         ),
         (
             ArchiveVersion::Rar50,
             5,
             true,
             139930,
-            "f37416b0b4b1bcbb77b35008ceb4b6a13a99800a61266316cb1c4ff868ac3e11",
+            "18bd58546d0a0bce0b10b82e2e8af32f0a1a2688ff6c65024d705d7a8e29be8d",
         ),
     ];
     check_ladder(CompressionTuning::RarLike, expected);
