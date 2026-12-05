@@ -1178,7 +1178,7 @@ impl Archive {
     fn expected_end_flags(&self) -> EndFlags {
         let continues = self.files().last().is_some_and(FileHeader::is_split_after);
         EndFlags {
-            // WinRAR sets it on service blocks and the end alike, rars on neither.
+            // RAR sets it on service blocks and the end alike, stock rars on neither.
             header: self
                 .recovery_service()
                 .map_or(0, |record| record.block.flags & HFL_SKIP_IF_UNKNOWN),
