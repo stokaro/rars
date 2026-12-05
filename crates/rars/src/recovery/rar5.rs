@@ -10,3 +10,5 @@ pub use errors::{Error, Result};
 mod implementation;
 #[cfg(feature = "recovery")]
 pub use implementation::*;
+#[cfg(feature = "recovery")]
+pub(crate) use implementation::{accumulate_scaled, invert_matrix, rev_coefficient};
