@@ -1,5 +1,5 @@
-//! The lazy parse over long and short hash chains that the rar-like levels 3
-//! and 4 take (see [`EncodeOptions::long_chains`] and ArcForge #403).
+//! The lazy parse over long and short hash chains that the rar-like level 3
+//! takes (see [`EncodeOptions::long_chains`] and ArcForge #403).
 //!
 //! The shortest-path parse spends most of its time searching a tree at every
 //! position. This parse searches only where it is about to code, as the lazy

@@ -339,27 +339,34 @@ struct RarLikeEffort {
 /// but Rust sources and Markdown about 8% larger, as the shortest-path parse
 /// did.
 ///
-/// `-m4` takes the same parse with 32 long candidates a search. It packs word
-/// text and source code about 3% and 1.5% smaller than `-m3`, in about RAR's
-/// `-m4` time or less, though still about 8% larger than RAR's `-m4`.
+/// `-m4` parses by shortest path over a tree searched up to 16 nodes deep,
+/// with a nice length of 64 and level 5's collision rule. Level 3's parse
+/// with 32 long candidates packed Rust sources and Markdown 3% larger than
+/// this level's earlier shortest-path parse (12 nodes, impatience 1), and
+/// about 9% larger than RAR's `-m4`. This one packs them 3% smaller than
+/// that earlier parse, within 2.5% of RAR's `-m4`, and word text 4%
+/// smaller than `-m3`, though still 8% larger than RAR's `-m4`. It takes
+/// about twice RAR's time on source code: every block job seeds a tree from
+/// a dictionary of history, which costs nearly as much as parsing it.
 ///
 /// `-m5` keeps the shortest-path parse. It prices once, with flat prices, and
 /// searches a tree up to 48 nodes deep at every position, giving up early
 /// only at a hash collision. Word text needs that depth: under a four-byte
 /// hash a common word heads a tree of a few hundred thousand positions, and
 /// the longest match sits near its leaves. Machine code needs the collision
-/// rule, without which the deep search took five times as long on it. It
-/// packs word text and source code within 1% of RAR's `-m5`, in up to twice
-/// RAR's CPU time on text and more on source code.
+/// rule, without which the deep search took five times as long on it. Over
+/// its 8 MiB dictionary it packs word text, source code and the bench tree
+/// smaller than RAR's `-m5`, in about twice RAR's wall time and two to three
+/// times its CPU time.
 ///
-/// `-m3` and `-m4` judge filters by byte statistics, as levels 1 and 2 do,
+/// `-m3` judges filters by byte statistics, as levels 1 and 2 do, and `-m4`
 /// and `-m5` by sample encodes (see [`estimated_search`]); the measurements
 /// include that.
 fn rar_like_effort(level: u8, tuning: CompressionTuning) -> Option<RarLikeEffort> {
     let (candidates, nice, passes, impatience, long_chains) = match (tuning, level) {
         (CompressionTuning::Rars, _) | (_, 0..=2) => return None,
         (_, 3) => (8, 128, 1, 2, true),
-        (_, 4) => (32, 128, 1, 2, true),
+        (_, 4) => (16, 64, 1, 3, false),
         (_, _) => (48, 128, 1, 3, false),
     };
     Some(RarLikeEffort {
@@ -425,9 +432,11 @@ pub(super) fn compression_method_for_level(level: Option<u8>) -> Result<u8> {
 /// 16.
 ///
 /// The two chain-walking levels below the default keep to 1 MiB. The rar-like
-/// level 4 keeps level 3's 4 MiB, since it walks the same chains. The rar-like
-/// level 5 takes 8 MiB, so that it still finds a repeat between 4 and 8 MiB
-/// back, as RAR's 32 MiB default window does (ArcForge #403).
+/// level 4 keeps to 4 MiB, as level 3 does: each block job of its
+/// shortest-path parse seeds a tree from a dictionary of history, so a larger
+/// one costs time at every job. The rar-like level 5 takes 8 MiB, so that it
+/// still finds a repeat between 4 and 8 MiB back, as RAR's 32 MiB default
+/// window does (ArcForge #403).
 fn fitted_dictionary_cap(level: u8, tuning: CompressionTuning) -> u64 {
     let megabytes = match (tuning, level) {
         (_, 0..=2) => 1,
@@ -1896,16 +1905,16 @@ mod tuning_tests {
     fn the_rar_like_levels_three_to_five_search_like_rar() {
         for (level, candidates, nice, passes, impatience, megabytes) in [
             (3, 8, 128, 1, 2, 4),
-            (4, 32, 128, 1, 2, 4),
+            (4, 16, 64, 1, 3, 4),
             (5, 48, 128, 1, 3, 8),
         ] {
             let rar_like = options(level, CompressionTuning::RarLike);
-            // Levels 3 and 4 parse lazily over long chains, looking one
-            // position ahead; 5 by shortest path.
-            assert_eq!(rar_like.optimal_parse, level == 5, "level {level}");
-            assert_eq!(rar_like.long_chains, level != 5, "level {level}");
+            // Level 3 parses lazily over long chains, looking one position
+            // ahead; 4 and 5 by shortest path.
+            assert_eq!(rar_like.optimal_parse, level != 3, "level {level}");
+            assert_eq!(rar_like.long_chains, level == 3, "level {level}");
             assert!(rar_like.lazy_matching && !rar_like.greedy);
-            if level != 5 {
+            if level == 3 {
                 assert_eq!(rar_like.lazy_lookahead, 1);
             }
             assert_eq!(rar_like.max_match_candidates, candidates, "level {level}");
@@ -1916,9 +1925,9 @@ mod tuning_tests {
                 fitted_dictionary_cap(level, CompressionTuning::RarLike),
                 megabytes << 20
             );
-            // Levels 3 and 4 judge filters by byte statistics, 5 by sample
+            // Level 3 judges filters by byte statistics, 4 and 5 by sample
             // encodes.
-            assert_eq!(estimated_search(rar_like), level != 5, "level {level}");
+            assert_eq!(estimated_search(rar_like), level == 3, "level {level}");
             // rars's own levels search the whole cut and search deeper.
             let rars = options(level, CompressionTuning::Rars);
             assert_eq!(rars.tree_impatience, 0);

@@ -255,9 +255,10 @@ fn the_rars_ladder_writes_what_it_wrote_before_the_move_to_upstream() {
 /// gives them; the sizes and every other byte did not. Level 3's rows
 /// changed again when it took the lazy parse over twelve-byte chains, and
 /// level 4's and 5's when 4 took it with more candidates and 5 a deeper tree
-/// search, which keeps each level smaller than the one below. Levels 3 and
-/// 4 moved by a few bytes when the long chains' heads came to follow the
-/// dictionary, since these members' dictionaries are under 2 MiB.
+/// search, which keeps each level smaller than the one below. Level 3 moved
+/// by a few bytes when the long chains' heads came to follow the
+/// dictionary, since these members' dictionaries are under 2 MiB, and level
+/// 4 when it went back to the shortest-path parse with a deeper search.
 #[test]
 fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
     let expected: Expected = &[
@@ -272,8 +273,8 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             4,
             false,
-            140757,
-            "bcce260e39c2044341075fc9187a14f6c7a9d016d70d51d62d80fa1822dd0b82",
+            137553,
+            "c6cbdc06d55845c0911e3ace7981640b6c5a374892575a261f417603ebf12135",
         ),
         (
             ArchiveVersion::Rar50,
@@ -293,8 +294,8 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             4,
             true,
-            140667,
-            "ca2b03d264ca61bb7c1ee775b577198d6676b166ade8c3887d6ea371ef291559",
+            137480,
+            "301302a43b3f6a85b644b9f0d419d6caf65a14637ce0650068176b129c203332",
         ),
         (
             ArchiveVersion::Rar50,

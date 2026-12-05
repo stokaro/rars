@@ -865,9 +865,9 @@ mod tests {
     fn default_planning_keeps_the_whole_member_threshold() {
         const MIB: u64 = 1024 * 1024;
         let resources = WriterResources::with_default_planning(DEFAULT_WRITER_MEMORY_LIMIT);
-        // Level 5 searches a tree, over an 8 MiB window. Levels 3 and 4
-        // parse lazily now, and an 8 MiB member of them routes far under
-        // the threshold.
+        // Level 5 searches a tree, over an 8 MiB window. Level 3 parses
+        // lazily now, and an 8 MiB member of it routes far under the
+        // threshold.
         let (settings, _) = default_job(5, false, &resources);
         let size = 8 * MIB;
         let required = whole_member_routing_workspace(size, &settings);
