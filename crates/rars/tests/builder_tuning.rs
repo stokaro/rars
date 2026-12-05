@@ -39,18 +39,16 @@ fn archives_read_back_at_every_level_in_both_tunings() {
     }
 }
 
-/// Upstream's rar-like level 5 kept the settings of rars's own, so only
-/// levels 3 and 4 differ.
 #[test]
-fn the_tunings_differ_at_levels_three_and_four() {
-    for level in [0, 1, 2, 5] {
+fn the_tunings_differ_only_above_level_two() {
+    for level in 0..=2 {
         assert_eq!(
             write(ArchiveVersion::Rar50, level, CompressionTuning::RarLike),
             write(ArchiveVersion::Rar50, level, CompressionTuning::Rars),
             "level {level}"
         );
     }
-    for level in 3..=4 {
+    for level in 3..=5 {
         assert_ne!(
             write(ArchiveVersion::Rar50, level, CompressionTuning::RarLike),
             write(ArchiveVersion::Rar50, level, CompressionTuning::Rars),
@@ -248,4 +246,57 @@ fn the_rars_ladder_writes_what_it_wrote_before_the_move_to_upstream() {
         ),
     ];
     check_ladder(CompressionTuning::Rars, expected);
+}
+
+/// The rar-like levels 3 to 5 search with the settings ArcForge measured
+/// against RAR 7.23 (#403), on upstream's ladder. These are the sizes and
+/// BLAKE2s of the archives the copy at ArcForge commit `b05f4eb` wrote with
+/// them, before it moved to upstream `52490c6c`.
+#[test]
+fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
+    let expected: Expected = &[
+        (
+            ArchiveVersion::Rar50,
+            3,
+            false,
+            149361,
+            "8799df4a3ea2b7ec0d8a2cae4a64779e461c543419957721b55e78d2a99b6ed2",
+        ),
+        (
+            ArchiveVersion::Rar50,
+            4,
+            false,
+            142506,
+            "536abc0c7c526033a558e2a3c206e9befeac589f9e4a0f961eeddae831ab4425",
+        ),
+        (
+            ArchiveVersion::Rar50,
+            5,
+            false,
+            140003,
+            "d79973dea00d234d1eeff168431766eaa2edac2e01235aa3198c30502e4fb4ea",
+        ),
+        (
+            ArchiveVersion::Rar50,
+            3,
+            true,
+            149288,
+            "180ce9568054e189072f0198a6c604b5b70e368812329454f5b468dff3790f48",
+        ),
+        (
+            ArchiveVersion::Rar50,
+            4,
+            true,
+            142433,
+            "de0cbf463b0f4877a7b635aecdcddf214e145fc57a67c244216dee478c6d904b",
+        ),
+        (
+            ArchiveVersion::Rar50,
+            5,
+            true,
+            139930,
+            "f0aa2f891f4c518fbabff4a821004c43b5ef5e09919f5d86ac652cdab7724772",
+        ),
+    ];
+    check_ladder(CompressionTuning::RarLike, expected);
 }
