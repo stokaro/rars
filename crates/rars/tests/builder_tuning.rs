@@ -254,7 +254,9 @@ fn the_rars_ladder_writes_what_it_wrote_before_the_move_to_upstream() {
 /// since, when the main and end headers took the skip-if-unknown flag RAR
 /// gives them; the sizes and every other byte did not. Level 3's rows
 /// changed again when it took the lazy parse over twelve-byte chains, and
-/// its archives are 3% smaller; levels 4 and 5 still write what they wrote.
+/// its archives are 3% smaller, and moved by a few bytes when the long
+/// chains' heads came to follow the dictionary, since these members'
+/// dictionaries are under 2 MiB; levels 4 and 5 still write what they wrote.
 #[test]
 fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
     let expected: Expected = &[
@@ -262,8 +264,8 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             3,
             false,
-            144655,
-            "3cffb219a554142849f46648fba51247960ae29b4d5a411d59c761b3737e1dbc",
+            144687,
+            "510b3a8e5f73edb4ebee7d013fdae1c078c2ed6f30ae0854db80d29455368a52",
         ),
         (
             ArchiveVersion::Rar50,
@@ -283,8 +285,8 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             3,
             true,
-            144580,
-            "75f31dbf5e6b5dd211c79bf58723408371ea26316c8df538ffb850f06cbf9eb2",
+            144606,
+            "fbed4cf42b4ebba939df2a9dc13fcc387d6e5c4b69c9a63231bffde79bd62849",
         ),
         (
             ArchiveVersion::Rar50,
