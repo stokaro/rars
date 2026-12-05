@@ -1533,6 +1533,7 @@ fn prepare_member<'a>(
                     salt,
                     iv,
                     keys: keys.clone(),
+                    hash_mac: header_keys.is_none(),
                 }),
             };
             (
@@ -1702,6 +1703,7 @@ impl InPlace {
                     salt,
                     iv: fresh_iv()?,
                     keys,
+                    hash_mac: header_keys.is_none(),
                 })
             }
             None => None,
@@ -1941,6 +1943,9 @@ struct MemberEncryption {
     salt: [u8; 16],
     iv: [u8; 16],
     keys: Rar50Keys,
+    /// The checksums are MACs keyed by the password. RAR writes them so only
+    /// when the headers are readable: encrypted headers already hide them.
+    hash_mac: bool,
 }
 
 impl MemberHeader {
@@ -1961,13 +1966,17 @@ impl MemberHeader {
                     encryption.salt,
                     encryption.iv,
                     encryption.keys.checked_password_record()?,
-                    true,
+                    encryption.hash_mac,
                 )?;
-                (
-                    encryption.keys.checked_crc_mac(crc32)?,
-                    hash.map(|hash| encryption.keys.checked_hash_mac(hash))
-                        .transpose()?,
-                )
+                if encryption.hash_mac {
+                    (
+                        encryption.keys.checked_crc_mac(crc32)?,
+                        hash.map(|hash| encryption.keys.checked_hash_mac(hash))
+                            .transpose()?,
+                    )
+                } else {
+                    (crc32, hash)
+                }
             }
             None => (crc32, hash),
         };
@@ -2631,8 +2640,9 @@ struct Enciphered {
     plain_read: u64,
     /// Taken once the plaintext runs out and the final block is padded.
     cipher: Option<OutgoingCipher>,
-    /// MACs the checksums of a member hashed on its copy.
-    keys: Rar50Keys,
+    /// MACs the checksums of a member hashed on its copy; `None` behind
+    /// encrypted headers, where RAR writes them plain.
+    mac_keys: Option<Rar50Keys>,
     pending: Bytes,
     pending_len: usize,
     pending_at: usize,
@@ -2645,6 +2655,7 @@ impl Enciphered {
         plain: FragmentSource,
         plain_len: u64,
         keys: Rar50Keys,
+        hash_mac: bool,
         iv: [u8; 16],
         resources: &WriterResources,
     ) -> Result<Self> {
@@ -2653,7 +2664,7 @@ impl Enciphered {
             plain_len,
             plain_read: 0,
             cipher: Some(OutgoingCipher::new(&keys, iv, resources)?),
-            keys,
+            mac_keys: hash_mac.then_some(keys),
             // A chunk, the partial block the cipher holds back before it, and
             // the final padding after it.
             pending: Bytes::zeroed(Self::PLAIN_CHUNK as usize + 32, resources)?,
@@ -2716,12 +2727,18 @@ impl Enciphered {
             )?;
             self.plain_read += chunk;
             if let Some(copied) = emitted.member {
-                member = Some(FragmentChecksums {
-                    crc32: self.keys.checked_crc_mac(copied.crc32)?,
-                    hash: copied
-                        .hash
-                        .map(|hash| self.keys.checked_hash_mac(hash))
-                        .transpose()?,
+                member = Some(match &self.mac_keys {
+                    Some(keys) => FragmentChecksums {
+                        crc32: keys.checked_crc_mac(copied.crc32)?,
+                        hash: copied
+                            .hash
+                            .map(|hash| keys.checked_hash_mac(hash))
+                            .transpose()?,
+                    },
+                    None => FragmentChecksums {
+                        crc32: copied.crc32,
+                        hash: copied.hash,
+                    },
                 });
             }
             if self.plain_read == self.plain_len {
@@ -3250,14 +3267,18 @@ fn prepare_volume_member<'a>(
     if let Some(password) = entry.password.as_deref() {
         let (salt, keys) = write_keys.for_password(password)?;
         let iv = iv.expect("an IV is drawn for every member with a password");
-        volume_member.crc32 = keys.checked_crc_mac(crc32)?;
-        volume_member.hash = hash.map(|hash| keys.checked_hash_mac(hash)).transpose()?;
+        // Behind encrypted headers RAR keeps the checksums plain.
+        if !plan.header_encrypted {
+            volume_member.crc32 = keys.checked_crc_mac(crc32)?;
+            volume_member.hash = hash.map(|hash| keys.checked_hash_mac(hash)).transpose()?;
+        }
         volume_member.payload_len = padded_to_cipher_block(plain_len)?;
         volume_member.encryption = Some((salt, iv, keys.checked_password_record()?));
         volume_member.source = FragmentSource::Encrypted(Box::new(Enciphered::new(
             volume_member.source,
             plain_len,
             keys,
+            !plan.header_encrypted,
             iv,
             resources,
         )?));
@@ -4247,8 +4268,9 @@ struct OpenFragment {
 /// known from the start, so the set is the one a spooled member makes.
 struct VolumeInPlace<'a> {
     cipher: Option<OutgoingCipher>,
-    /// MACs the checksums of an encrypted member.
-    keys: Option<Rar50Keys>,
+    /// MACs the checksums of an encrypted member; `None` behind encrypted
+    /// headers, where RAR writes them plain.
+    mac_keys: Option<Rar50Keys>,
     /// Neither solid nor too small, so packing that does not pay stores it.
     may_store: bool,
     taken: u64,
@@ -4326,13 +4348,13 @@ impl<'a> VolumeInPlace<'a> {
             },
             encryption: None,
         };
-        let (keys, cipher) = match entry.password.as_deref() {
+        let (mac_keys, cipher) = match entry.password.as_deref() {
             Some(password) => {
                 let (salt, keys) = write_keys.for_password(password)?;
                 let iv = iv.expect("an IV is drawn for every member with a password");
                 member.encryption = Some((salt, iv, keys.checked_password_record()?));
                 let cipher = OutgoingCipher::new(&keys, iv, resources)?;
-                (Some(keys), Some(cipher))
+                ((!plan.header_encrypted).then_some(keys), Some(cipher))
             }
             None => (None, None),
         };
@@ -4344,7 +4366,7 @@ impl<'a> VolumeInPlace<'a> {
         );
         Ok(Self {
             cipher,
-            keys,
+            mac_keys,
             may_store,
             taken: 0,
             cutter: Cutter {
@@ -4419,7 +4441,7 @@ impl<'a> VolumeInPlace<'a> {
         };
         let member = &mut self.cutter.member;
         member.payload_len = payload_len;
-        (member.crc32, member.hash) = match &self.keys {
+        (member.crc32, member.hash) = match &self.mac_keys {
             Some(keys) => (
                 keys.checked_crc_mac(closed.crc32)?,
                 closed
@@ -4870,7 +4892,15 @@ fn fragment_header(
     let split_after = fragment.is_some();
     let mut extra = Bytes::new(resources);
     if let Some((salt, iv, check_value)) = member.encryption {
-        write_file_encryption_record(&mut extra, salt, iv, check_value, !split_after)?;
+        // Only the last fragment's checksums can be MACs, and only when the
+        // headers are readable, as RAR writes them.
+        write_file_encryption_record(
+            &mut extra,
+            salt,
+            iv,
+            check_value,
+            !split_after && header_keys.is_none(),
+        )?;
     }
     if let Some(hash) = fragment.map_or(member.hash, |f| f.hash) {
         write_hash_record_with_value(&mut extra, hash)?;
@@ -6692,9 +6722,10 @@ mod stored_pipe_tests {
     }
 
     // The fingerprints below were captured before the refactors these tests
-    // guard, and taken again once when the main, end, Quick Open and
-    // recovery record headers took the skip-if-unknown flag RAR gives them;
-    // the lengths stayed the same.
+    // guard, and taken again when the main, end, Quick Open and recovery
+    // record headers took the skip-if-unknown flag RAR gives them, and for
+    // the archives with encrypted headers when their files' checksums
+    // became plain, as RAR writes them; the lengths stayed the same.
     #[test]
     fn stored_pipe_archives_match_fingerprints_captured_from_master() {
         let entries = entries();
@@ -6769,7 +6800,7 @@ mod stored_pipe_tests {
             ("quick_open", "2570528:fc8343b3c3032f53"),
             ("recovery", "2715547:24ef3a55c3f515f3"),
             ("encrypted", "2570418:08be9c94c713f424"),
-            ("encrypted_headers", "2570606:6e7277e4fb2b2cf6"),
+            ("encrypted_headers", "2570606:cda5610b507cd53e"),
         ];
         let actual: Vec<_> = cases
             .iter()
@@ -6895,10 +6926,10 @@ mod stored_pipe_tests {
             ),
         ];
         let expected = [
-            ("seekable", "2570606:4fbd05a3"),
+            ("seekable", "2570606:b58c12f4"),
             (
                 "volumes",
-                "1000000:71f75cb1 1000000:99ca153b 571274:048c325e",
+                "1000000:71f75cb1 1000000:99ca153b 571274:38574c35",
             ),
         ];
         crate::write_stream::assert_fingerprints(&cases, &expected);

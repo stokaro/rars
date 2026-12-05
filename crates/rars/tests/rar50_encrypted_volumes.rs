@@ -67,6 +67,8 @@ fn the_locator_counts_from_the_main_header() {
 fn only_a_split_member_s_last_part_marks_its_checksums_as_macs() {
     // Earlier parts carry the plain CRC32 of their ciphertext, so a reader
     // told they are MACs computes a MAC and reports a packed data checksum error.
+    // Behind encrypted headers no part is keyed, as in RAR's
+    // htb_multivol_hp set: the headers already hide the checksums.
     for header_encryption in [false, true] {
         let volumes = build(header_encryption, Some(64 * 1024));
         assert!(volumes.len() > 2);
@@ -76,7 +78,13 @@ fn only_a_split_member_s_last_part_marks_its_checksums_as_macs() {
                 let Block::File(file) = block else { continue };
                 let last = index + 1 == volumes.len();
                 let mac = file.encryption.as_ref().unwrap().flags & 0x0002 != 0;
-                assert_eq!(mac, last, "volume {} of {}", index + 1, volumes.len());
+                assert_eq!(
+                    mac,
+                    last && !header_encryption,
+                    "header_encryption={header_encryption}: volume {} of {}",
+                    index + 1,
+                    volumes.len()
+                );
                 if !last {
                     let packed = file.packed_data(&archive).unwrap();
                     assert_eq!(file.data_crc32, Some(rars::crc32::crc32(&packed)));
