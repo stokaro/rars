@@ -138,7 +138,7 @@ const MAX_REPRICE_GAP: u32 = 4096;
 const RATE_PRIOR: Price = 4 * ONE_BIT;
 
 /// The moving averages of [`Prices::spend`] weigh a new token as
-/// `1 >> RATE_SHIFT` of the total.
+/// `1 / 2^RATE_SHIFT` of the total.
 const RATE_SHIFT: u32 = 5;
 
 /// The most bytes one token counts for in the rate, so that a few long cheap
