@@ -865,10 +865,15 @@ mod tests {
     fn default_planning_keeps_the_whole_member_threshold() {
         const MIB: u64 = 1024 * 1024;
         let resources = WriterResources::with_default_planning(DEFAULT_WRITER_MEMORY_LIMIT);
-        let (settings, _) = default_job(3, false, &resources);
+        // Level 4 searches a tree over the 4 MiB window level 3 had. Level 3
+        // parses lazily now, and an 8 MiB member of it routes far under the
+        // threshold.
+        let (settings, _) = default_job(4, false, &resources);
         let size = 8 * MIB;
         let required = whole_member_routing_workspace(size, &settings);
         assert!(required > 256 * MIB);
+        let (lazy, _) = default_job(3, false, &resources);
+        assert!(whole_member_routing_workspace(size, &lazy) < 256 * MIB);
         let default_with_limit = resources.with_memory_limit(DEFAULT_WRITER_MEMORY_LIMIT);
         for resources in [WriterResources::default(), default_with_limit] {
             let plan =
