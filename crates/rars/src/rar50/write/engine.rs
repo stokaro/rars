@@ -3778,6 +3778,18 @@ impl VolumeWriter<'_> {
         let mut fitting = self
             .volume_size
             .saturating_sub(self.volume_overhead(largest)?);
+        // Just past a step in the recovery record's shard count the record
+        // over the largest body is the shorter one, so the body that leaves
+        // room for it can still be too long: step down by what it is over
+        // until a body fits. Each step is at least a byte, and a body of 0
+        // that does not fit means none does.
+        while fitting > 0 && !self.fits(fitting)? {
+            let over = self
+                .volume_overhead(fitting)?
+                .saturating_add(fitting)
+                .saturating_sub(self.volume_size);
+            fitting = fitting.saturating_sub(over.max(1));
+        }
         let budget = if self.fits(fitting)? {
             // The search goes no further than the volume less the overhead of
             // an empty body.

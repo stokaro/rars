@@ -1186,3 +1186,27 @@ fn a_set_of_encrypted_and_plain_members_reads_back_at_any_thread_count() {
         }
     }
 }
+
+/// RAR writes any volume size with a recovery record. Just past a multiple
+/// of 8 KiB the record over a volume's largest body has one shard more and
+/// is the shorter one, so the body that leaves room for it is still too
+/// long; the budget steps down to one that fits instead of refusing the
+/// size, as it did at 8,192 to 8,264 and 16,384 bytes for this member.
+#[cfg(feature = "recovery")]
+#[test]
+fn a_volume_just_past_a_recovery_shard_step_still_holds_a_body() {
+    let scratch = crate::scratch::case("volume-recovery-shard-step");
+    let resources = WriterResources::default().with_temp_dir(&*scratch);
+    let members = vec![(b"s.bin".to_vec(), noise(20_000, 7))];
+    let case = Case {
+        recovery: Some(5),
+        ..STORED_WITH_RECOVERY
+    };
+    for volume_size in (8_000..8_400).step_by(8).chain([16_384, 24_576, 32_768]) {
+        let volumes = write_small(&members, case, volume_size, &resources)
+            .unwrap_or_else(|error| panic!("{volume_size}: {error}"));
+        if volume_size % 64 == 0 {
+            assert!(extracted(&volumes, None) == members, "{volume_size}");
+        }
+    }
+}
