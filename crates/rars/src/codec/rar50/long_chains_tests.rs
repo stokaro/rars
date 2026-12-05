@@ -524,3 +524,100 @@ fn a_short_block_prices_from_its_own_choices_sooner() {
         assert_eq!(prices.reprice_at, first, "{len} bytes");
     }
 }
+
+/// Level 3's lazy parse, and the shortest path it keeps for most whole members.
+fn level_three(window: usize) -> (EncodeOptions, EncodeOptions, EncodeOptions) {
+    let lazy = long_options(8)
+        .with_parse_passes(1)
+        .with_tree_impatience(2)
+        .with_max_match_distance(window);
+    let shortest = lazy
+        .with_optimal_parse(true)
+        .with_long_chains(false)
+        .with_nice_match_length(32);
+    (
+        lazy.with_whole_member_shortest_path(Some(32)),
+        lazy,
+        shortest,
+    )
+}
+
+/// Bytes of every value, as machine code has: copies of a few kilobytes of
+/// noise, each with a byte in 97 changed.
+fn binary(len: usize, seed: u64) -> Vec<u8> {
+    let source = noise(4096, seed);
+    let mut out = Vec::with_capacity(len);
+    let mut copy = 0u8;
+    while out.len() < len {
+        let start = out.len();
+        out.extend_from_slice(&source);
+        for byte in out[start..].iter_mut().step_by(97) {
+            *byte = byte.wrapping_add(copy | 1);
+        }
+        copy = copy.wrapping_add(1);
+    }
+    out.truncate(len);
+    out
+}
+
+/// The lazy parse packs whole members of text from 2 KiB to 4 MiB larger
+/// than the shortest path that level 3 took before it, so it hands them back
+/// to that parse, and machine code past 128 KiB too, which it parses slower.
+/// Shorter text, and shorter machine code, keep the lazy parse, which packs
+/// them smaller.
+#[test]
+fn whole_members_take_the_shortest_path_from_2_kib_to_4_mib() {
+    let (options, lazy, shortest) = level_three(128 << 10);
+    let text = words(24 << 10, 41);
+    for len in [2049, 24 << 10] {
+        let member = &text[..len];
+        let chosen = encode_lz_member_with_options(member, 0, options).unwrap();
+        let parsed = encode_lz_member_with_options(member, 0, shortest).unwrap();
+        assert!(chosen == parsed, "{len} bytes of text");
+    }
+    let member = &text[..24 << 10];
+    assert!(round_trip(member, options) < round_trip(member, lazy));
+    let code = binary((128 << 10) + 1, 47);
+    let chosen = encode_lz_member_with_options(&code, 0, options).unwrap();
+    let parsed = encode_lz_member_with_options(&code, 0, shortest).unwrap();
+    assert!(chosen == parsed, "{} bytes of binary", code.len());
+    let lazily = [
+        (&text[..2048], "text"),
+        (&binary(128 << 10, 43)[..], "binary"),
+    ];
+    for (member, kind) in lazily {
+        let chosen = encode_lz_member_with_options(member, 0, options).unwrap();
+        let parsed = encode_lz_member_with_options(member, 0, lazy).unwrap();
+        assert!(chosen == parsed, "{} bytes of {kind}", member.len());
+    }
+    // The choice is the member's, made by its length before its bytes.
+    for (len, may) in [
+        (2048, false),
+        (2049, true),
+        (4 << 20, true),
+        ((4 << 20) + 1, false),
+    ] {
+        assert_eq!(options.may_parse_by_shortest_path(len), may, "{len}");
+        assert!(!lazy.may_parse_by_shortest_path(len));
+        assert!(!shortest.may_parse_by_shortest_path(len));
+    }
+}
+
+/// A member coded against the members before it keeps the lazy parse: only
+/// a member coded whole is handed to the shortest path.
+#[test]
+fn a_member_with_history_keeps_the_lazy_parse() {
+    let (options, lazy, _) = level_three(128 << 10);
+    let text = words(48 << 10, 47);
+    let (first, second) = text.split_at(24 << 10);
+    let mut chosen = Unpack50Encoder::with_options(options);
+    let mut lazily = Unpack50Encoder::with_options(lazy);
+    assert!(
+        chosen.encode_member(first, 0).unwrap() != lazily.encode_member(first, 0).unwrap(),
+        "the first member is coded whole"
+    );
+    assert!(chosen.encode_member(second, 0).unwrap() == lazily.encode_member(second, 0).unwrap());
+    let history = encode_lz_member_with_history_and_options(second, first, 0, options).unwrap();
+    let parsed = encode_lz_member_with_history_and_options(second, first, 0, lazy).unwrap();
+    assert!(history == parsed);
+}
