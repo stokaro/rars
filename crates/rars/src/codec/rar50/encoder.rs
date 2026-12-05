@@ -547,8 +547,8 @@ pub struct EncodeOptions {
     /// four-byte ones, up to `max_match_candidates` of them, and choose
     /// between literals and matches by what each is expected to cost in its
     /// block. The long chains reach the long matches of text in a few
-    /// candidates where the four-byte ones need many. Greedy parsing and the
-    /// optimal parse ignore it.
+    /// candidates where the four-byte ones need many. The rar-like levels 3
+    /// and 4 use it. Greedy parsing and the optimal parse ignore it.
     pub long_chains: bool,
 }
 

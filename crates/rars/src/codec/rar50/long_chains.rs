@@ -1,5 +1,5 @@
-//! The lazy parse over long and short hash chains that the rar-like level 3
-//! takes (see [`EncodeOptions::long_chains`] and ArcForge #403).
+//! The lazy parse over long and short hash chains that the rar-like levels 3
+//! and 4 take (see [`EncodeOptions::long_chains`] and ArcForge #403).
 //!
 //! The shortest-path parse spends most of its time searching a tree at every
 //! position. This parse searches only where it is about to code, as the lazy
@@ -138,7 +138,7 @@ const MAX_REPRICE_GAP: u32 = 4096;
 const RATE_PRIOR: Price = 4 * ONE_BIT;
 
 /// The moving averages of [`Prices::spend`] weigh a new token as
-/// `1 >> RATE_SHIFT` of the total.
+/// `1 / 2^RATE_SHIFT` of the total.
 const RATE_SHIFT: u32 = 5;
 
 /// The most bytes one token counts for in the rate, so that a few long cheap
