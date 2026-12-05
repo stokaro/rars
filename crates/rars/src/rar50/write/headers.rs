@@ -14,7 +14,7 @@ use crate::crypto::rar50::{Rar50Keys, WRITE_KDF_COUNT_LOG};
 use crate::rar50::framing::{checked_image_len, image_size_error, HeaderImage, HeaderScratch};
 use crate::rar50::{
     FHEXTRA_CRYPT, FHEXTRA_HASH, FHEXTRA_SUBDATA, FHFL_CRC32, FHFL_DIRECTORY, FHFL_MTIME,
-    HEAD_CRYPT, HEAD_END, HEAD_MAIN, HFL_EXTRA, MHEXTRA_ARCHIVE_METADATA,
+    HEAD_CRYPT, HEAD_END, HEAD_MAIN, HFL_EXTRA, HFL_SKIP_IF_UNKNOWN, MHEXTRA_ARCHIVE_METADATA,
     MHEXTRA_ARCHIVE_METADATA_NAME, MHEXTRA_ARCHIVE_METADATA_TIME, MHEXTRA_LOCATOR,
     MHEXTRA_LOCATOR_QUICK_OPEN, MHEXTRA_LOCATOR_RECOVERY,
 };
@@ -529,7 +529,7 @@ pub(super) fn write_main_header(
     write_block(
         out,
         HEAD_MAIN,
-        if extra.is_empty() { 0 } else { HFL_EXTRA },
+        main_header_flags(extra),
         None,
         specific.as_slice(),
         extra,
@@ -554,7 +554,7 @@ pub(super) fn encrypted_main_header_block(
     }
     HeaderImage::new(
         HEAD_MAIN,
-        if extra.is_empty() { 0 } else { HFL_EXTRA },
+        main_header_flags(extra),
         None,
         specific.as_slice(),
         extra,
@@ -651,13 +651,23 @@ pub(crate) fn write_end_header(
     write_block(
         out,
         HEAD_END,
-        0,
+        END_HEADER_FLAGS,
         None,
         &end_header_specific(end_flags),
         &[],
         &[],
         resources,
     )
+}
+
+/// RAR marks its main, Quick Open, recovery record and end headers to be
+/// skipped by a reader that does not know them; ArcForge's archives carry
+/// the same flags, so RAR's repair and update keep their bytes.
+pub(crate) const END_HEADER_FLAGS: u64 = HFL_SKIP_IF_UNKNOWN;
+
+/// The flags of a main header with `extra`, as RAR writes them.
+pub(crate) fn main_header_flags(extra: &[u8]) -> u64 {
+    HFL_SKIP_IF_UNKNOWN | if extra.is_empty() { 0 } else { HFL_EXTRA }
 }
 
 pub(crate) fn end_header_specific(end_flags: u64) -> HeaderScratch<10> {
