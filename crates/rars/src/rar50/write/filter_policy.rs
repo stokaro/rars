@@ -339,19 +339,28 @@ struct RarLikeEffort {
 /// but Rust sources and Markdown about 8% larger, as the shortest-path parse
 /// did.
 ///
-/// `-m4` and `-m5` keep the shortest-path parse, which prices once, or twice
-/// at `-m5`, with flat prices on the first pass, and searches a tree that
-/// gives up early on positions whose matches stay short: 12 candidates for
-/// `-m4`, 12 with a nice length of 128 and two passes for `-m5`. `-m3` judges
-/// filters by byte statistics, as levels 1 and 2 do, and `-m4` and `-m5` by
-/// sample encodes, since they search past that depth (see
-/// [`estimated_search`]); the measurement includes that.
+/// `-m4` takes the same parse with 32 long candidates a search. It packs word
+/// text and source code about 3% and 1.5% smaller than `-m3`, in about RAR's
+/// `-m4` time or less, though still about 8% larger than RAR's `-m4`.
+///
+/// `-m5` keeps the shortest-path parse. It prices once, with flat prices, and
+/// searches a tree up to 48 nodes deep at every position, giving up early
+/// only at a hash collision. Word text needs that depth: under a four-byte
+/// hash a common word heads a tree of a few hundred thousand positions, and
+/// the longest match sits near its leaves. Machine code needs the collision
+/// rule, without which the deep search took five times as long on it. It
+/// packs word text and source code within 1% of RAR's `-m5`, in up to twice
+/// RAR's CPU time on text and more on source code.
+///
+/// `-m3` and `-m4` judge filters by byte statistics, as levels 1 and 2 do,
+/// and `-m5` by sample encodes (see [`estimated_search`]); the measurements
+/// include that.
 fn rar_like_effort(level: u8, tuning: CompressionTuning) -> Option<RarLikeEffort> {
     let (candidates, nice, passes, impatience, long_chains) = match (tuning, level) {
         (CompressionTuning::Rars, _) | (_, 0..=2) => return None,
         (_, 3) => (8, 128, 1, 2, true),
-        (_, 4) => (12, 64, 1, 1, false),
-        (_, _) => (12, 128, 2, 1, false),
+        (_, 4) => (32, 128, 1, 2, true),
+        (_, _) => (48, 128, 1, 3, false),
     };
     Some(RarLikeEffort {
         candidates,
@@ -415,13 +424,16 @@ pub(super) fn compression_method_for_level(level: Option<u8>) -> Result<u8> {
 /// keeps paying up to about 8 MiB; binaries stop at 4 and are slightly worse by
 /// 16.
 ///
-/// The two chain-walking levels below the default keep to 1 MiB.
+/// The two chain-walking levels below the default keep to 1 MiB. The rar-like
+/// levels 3 to 5 keep to 4 MiB: on word text and source code RAR's own `-m4`
+/// and `-m5` pack only 1 to 2% smaller with its 32 MiB default than with
+/// `-md4m`, and every block job of the shortest-path parse at level 5 seeds a
+/// tree from a dictionary of history, which at 8 MiB made it a third slower
+/// for those 1 to 2% (ArcForge #403).
 fn fitted_dictionary_cap(level: u8, tuning: CompressionTuning) -> u64 {
     let megabytes = match (tuning, level) {
         (_, 0..=2) => 1,
-        (_, 3) => 4,
-        (CompressionTuning::RarLike, 4) => 4,
-        (CompressionTuning::RarLike, _) => 8,
+        (_, 3) | (CompressionTuning::RarLike, _) => 4,
         (CompressionTuning::Rars, 4) => 8,
         _ => 16,
     };
@@ -979,11 +991,14 @@ fn choose_owned_filter(
 }
 
 /// Whether the search at these settings judges filters by byte statistics
-/// rather than sample encodes (see [`OwnedSearch::estimates`]): levels 1 to 3.
+/// rather than sample encodes (see [`OwnedSearch::estimates`]): levels 1 to 3,
+/// and the rar-like level 4, whose lazy parse over long chains is as quick.
 /// There the sample encodes cost about as much as packing the member, and on
 /// the bench classes the statistics pick filters that pack as small.
 fn estimated_search(options: EncodeOptions) -> bool {
-    options.max_match_candidates <= match_candidates_for_level(3).expect("level 3 is a level")
+    options.long_chains
+        || options.max_match_candidates
+            <= match_candidates_for_level(3).expect("level 3 is a level")
 }
 
 /// The filters for one run of a member too large to search whole, ranged over
@@ -1881,16 +1896,16 @@ mod tuning_tests {
     fn the_rar_like_levels_three_to_five_search_like_rar() {
         for (level, candidates, nice, passes, impatience, megabytes) in [
             (3, 8, 128, 1, 2, 4),
-            (4, 12, 64, 1, 1, 4),
-            (5, 12, 128, 2, 1, 8),
+            (4, 32, 128, 1, 2, 4),
+            (5, 48, 128, 1, 3, 4),
         ] {
             let rar_like = options(level, CompressionTuning::RarLike);
-            // Level 3 parses lazily over long chains, looking one position
-            // ahead; 4 and 5 by shortest path.
-            assert_eq!(rar_like.optimal_parse, level != 3, "level {level}");
-            assert_eq!(rar_like.long_chains, level == 3, "level {level}");
+            // Levels 3 and 4 parse lazily over long chains, looking one
+            // position ahead; 5 by shortest path.
+            assert_eq!(rar_like.optimal_parse, level == 5, "level {level}");
+            assert_eq!(rar_like.long_chains, level != 5, "level {level}");
             assert!(rar_like.lazy_matching && !rar_like.greedy);
-            if level == 3 {
+            if level != 5 {
                 assert_eq!(rar_like.lazy_lookahead, 1);
             }
             assert_eq!(rar_like.max_match_candidates, candidates, "level {level}");
@@ -1901,17 +1916,17 @@ mod tuning_tests {
                 fitted_dictionary_cap(level, CompressionTuning::RarLike),
                 megabytes << 20
             );
-            // Level 3 judges filters by byte statistics, 4 and 5 by sample
+            // Levels 3 and 4 judge filters by byte statistics, 5 by sample
             // encodes.
-            assert_eq!(estimated_search(rar_like), level == 3, "level {level}");
+            assert_eq!(estimated_search(rar_like), level != 5, "level {level}");
             // rars's own levels search the whole cut and search deeper.
             let rars = options(level, CompressionTuning::Rars);
             assert_eq!(rars.tree_impatience, 0);
             assert!(rar_like.max_match_candidates < rars.max_match_candidates);
             assert!(rar_like.parse_passes <= rars.parse_passes);
             // The lazy parse stops a search at its nice length rather than
-            // committing to a match there, so level 3's is no measure of
-            // depth.
+            // committing to a match there, so its nice length is no measure
+            // of depth.
             if rar_like.optimal_parse {
                 assert!(rar_like.nice_match_length <= rars.nice_match_length);
             }

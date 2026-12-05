@@ -254,7 +254,8 @@ fn the_rars_ladder_writes_what_it_wrote_before_the_move_to_upstream() {
 /// since, when the main and end headers took the skip-if-unknown flag RAR
 /// gives them; the sizes and every other byte did not. Level 3's rows
 /// changed again when it took the lazy parse over twelve-byte chains, and
-/// its archives are 3% smaller; levels 4 and 5 still write what they wrote.
+/// level 4's and 5's when 4 took it with more candidates and 5 a deeper tree
+/// search, which keeps each level smaller than the one below.
 #[test]
 fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
     let expected: Expected = &[
@@ -269,15 +270,15 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             4,
             false,
-            142506,
-            "223f64a627f9d473824630fc5c0ff3311f0bf26f44486f0279c86f46166668a3",
+            140712,
+            "111f3a33713f41c129f5ab20de053fcba865875f845624f64c59c9bc0f8f586e",
         ),
         (
             ArchiveVersion::Rar50,
             5,
             false,
-            140003,
-            "397f602f58635c13c9fa61048e56ba482812bf4592861663f3df25d7daee7eaa",
+            135303,
+            "e76c307e88d3fbbcde15ae0f60db3f9f69b2aec36512e6c8e33169beb0f38359",
         ),
         (
             ArchiveVersion::Rar50,
@@ -290,16 +291,102 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             4,
             true,
-            142433,
-            "28c6d9abb17c0685fb39b5779d2eac7da3a96646dc5097ea61e6685b78fe7f84",
+            140637,
+            "2533a106fdb9ccc9318b674c153c79617d7f44d689c0d3281251ae989f1482d1",
         ),
         (
             ArchiveVersion::Rar50,
             5,
             true,
-            139930,
-            "18bd58546d0a0bce0b10b82e2e8af32f0a1a2688ff6c65024d705d7a8e29be8d",
+            135230,
+            "d3957a461f65bd56a849b30b6d6ea2fdf7d499bf22a67d87aac90cb62eff4c29",
         ),
     ];
     check_ladder(CompressionTuning::RarLike, expected);
+}
+
+/// A mebibyte of words drawn evenly from a vocabulary of 25, as in the word
+/// text of ArcForge #403's bench. Its longest matches lie deep in the trees
+/// and chains of a four-byte hash.
+fn word_text() -> Vec<u8> {
+    const WORDS: [&[u8]; 25] = [
+        b"archive",
+        b"member",
+        b"header",
+        b"volume",
+        b"window",
+        b"filter",
+        b"table",
+        b"solid",
+        b"length",
+        b"offset",
+        b"repair",
+        b"stream",
+        b"parity",
+        b"block",
+        b"dictionary",
+        b"and",
+        b"the",
+        b"of",
+        b"a",
+        b"is",
+        b"in",
+        b"for",
+        b"to",
+        b"with",
+        b"from",
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut text = Vec::with_capacity(1 << 20);
+    let mut on_line = 0;
+    while text.len() < 1 << 20 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        text.extend_from_slice(WORDS[(state % WORDS.len() as u64) as usize]);
+        on_line += 1;
+        text.push(if on_line % 13 == 0 { b'\n' } else { b' ' });
+    }
+    text.truncate(1 << 20);
+    text
+}
+
+/// Each rar-like level from 3 up packs no larger than the level below it:
+/// [`ladder_members`] solid or not, and [`word_text`], where level 4 once
+/// packed larger than level 3 (ArcForge #403).
+#[test]
+fn the_rar_like_levels_pack_smaller_as_they_go_up() {
+    for solid in [false, true] {
+        let sizes: Vec<usize> = (3..=5)
+            .map(|level| {
+                ladder_archive(
+                    ArchiveVersion::Rar50,
+                    level,
+                    solid,
+                    CompressionTuning::RarLike,
+                )
+                .len()
+            })
+            .collect();
+        assert!(
+            sizes.windows(2).all(|pair| pair[1] <= pair[0]),
+            "solid {solid}: levels 3 to 5 wrote {sizes:?}"
+        );
+    }
+    let text = word_text();
+    let sizes: Vec<usize> = (3..=5)
+        .map(|level| {
+            let mut builder = Builder::new(ArchiveVersion::Rar50)
+                .compression_level(Some(level))
+                .compression_tuning(CompressionTuning::RarLike);
+            builder
+                .add_bytes(b"words.txt".to_vec(), text.clone(), None, None)
+                .unwrap();
+            builder.to_bytes().unwrap().len()
+        })
+        .collect();
+    assert!(
+        sizes.windows(2).all(|pair| pair[1] <= pair[0]),
+        "word text: levels 3 to 5 wrote {sizes:?}"
+    );
 }
