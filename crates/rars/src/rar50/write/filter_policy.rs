@@ -425,15 +425,15 @@ pub(super) fn compression_method_for_level(level: Option<u8>) -> Result<u8> {
 /// 16.
 ///
 /// The two chain-walking levels below the default keep to 1 MiB. The rar-like
-/// levels 3 to 5 keep to 4 MiB: on word text and source code RAR's own `-m4`
-/// and `-m5` pack only 1 to 2% smaller with its 32 MiB default than with
-/// `-md4m`, and every block job of the shortest-path parse at level 5 seeds a
-/// tree from a dictionary of history, which at 8 MiB made it a third slower
-/// for those 1 to 2% (ArcForge #403).
+/// level 4 keeps level 3's 4 MiB, since it walks the same chains. The rar-like
+/// level 5 takes 8 MiB, so that it still finds a repeat between 4 and 8 MiB
+/// back, as RAR's 32 MiB default window does (ArcForge #403).
 fn fitted_dictionary_cap(level: u8, tuning: CompressionTuning) -> u64 {
     let megabytes = match (tuning, level) {
         (_, 0..=2) => 1,
-        (_, 3) | (CompressionTuning::RarLike, _) => 4,
+        (_, 3) => 4,
+        (CompressionTuning::RarLike, 4) => 4,
+        (CompressionTuning::RarLike, _) => 8,
         (CompressionTuning::Rars, 4) => 8,
         _ => 16,
     };
@@ -1897,7 +1897,7 @@ mod tuning_tests {
         for (level, candidates, nice, passes, impatience, megabytes) in [
             (3, 8, 128, 1, 2, 4),
             (4, 32, 128, 1, 2, 4),
-            (5, 48, 128, 1, 3, 4),
+            (5, 48, 128, 1, 3, 8),
         ] {
             let rar_like = options(level, CompressionTuning::RarLike);
             // Levels 3 and 4 parse lazily over long chains, looking one

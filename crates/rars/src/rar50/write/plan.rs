@@ -811,7 +811,7 @@ mod tests {
     }
 
     /// One thread's default budget admits the largest job a default plan makes,
-    /// level 5's at its fitted 4 MiB dictionary with filters searched, and
+    /// level 5's at its fitted 8 MiB dictionary with filters searched, and
     /// the 16 MiB one of rars's own level 5, without shrinking its
     /// dictionary, and reaches the routing threshold, so a member is routed
     /// the same at every thread count.
@@ -823,7 +823,7 @@ mod tests {
             for solid in [false, true] {
                 let (settings, admission) = default_job(level, solid, &resources);
                 if level == 5 {
-                    assert_eq!(settings.dictionary_size, 4 * 1024 * 1024, "solid {solid}");
+                    assert_eq!(settings.dictionary_size, 8 * 1024 * 1024, "solid {solid}");
                 }
                 largest = largest.max((admission, level));
             }
@@ -843,7 +843,7 @@ mod tests {
     fn one_default_thread_admits_a_level_5_job_unclamped() {
         let resources = WriterResources::with_default_planning(DEFAULT_WRITER_MEMORY_LIMIT);
         let (settings, _) = default_job(5, false, &resources);
-        assert_eq!(settings.dictionary_size, 4 * 1024 * 1024);
+        assert_eq!(settings.dictionary_size, 8 * 1024 * 1024);
         // rars's own level 5 makes the larger job.
         let (settings, admission) = tuned_job(5, false, crate::CompressionTuning::Rars, &resources);
         assert_eq!(settings.dictionary_size, 16 * 1024 * 1024);
@@ -865,9 +865,9 @@ mod tests {
     fn default_planning_keeps_the_whole_member_threshold() {
         const MIB: u64 = 1024 * 1024;
         let resources = WriterResources::with_default_planning(DEFAULT_WRITER_MEMORY_LIMIT);
-        // Level 5 searches a tree over the 4 MiB window level 3 had. Levels
-        // 3 and 4 parse lazily now, and an 8 MiB member of them routes far
-        // under the threshold.
+        // Level 5 searches a tree, over an 8 MiB window. Levels 3 and 4
+        // parse lazily now, and an 8 MiB member of them routes far under
+        // the threshold.
         let (settings, _) = default_job(5, false, &resources);
         let size = 8 * MIB;
         let required = whole_member_routing_workspace(size, &settings);

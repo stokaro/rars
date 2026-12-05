@@ -311,6 +311,10 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
 /// text of ArcForge #403's bench. Its longest matches lie deep in the trees
 /// and chains of a four-byte hash.
 fn word_text() -> Vec<u8> {
+    word_text_from(0x2545_f491_4f6c_dd1d)
+}
+
+fn word_text_from(seed: u64) -> Vec<u8> {
     const WORDS: [&[u8]; 25] = [
         b"archive",
         b"member",
@@ -338,7 +342,7 @@ fn word_text() -> Vec<u8> {
         b"with",
         b"from",
     ];
-    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut state = seed;
     let mut text = Vec::with_capacity(1 << 20);
     let mut on_line = 0;
     while text.len() < 1 << 20 {
@@ -390,5 +394,38 @@ fn the_rar_like_levels_pack_smaller_as_they_go_up() {
     assert!(
         sizes.windows(2).all(|pair| pair[1] <= pair[0]),
         "word text: levels 3 to 5 wrote {sizes:?}"
+    );
+}
+
+fn level_5_archive(data: Vec<u8>) -> usize {
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .compression_level(Some(5))
+        .compression_tuning(CompressionTuning::RarLike);
+    builder
+        .add_bytes(b"member.bin".to_vec(), data, None, None)
+        .unwrap();
+    builder.to_bytes().unwrap().len()
+}
+
+/// The rar-like level 5 reaches a repeat more than 4 MiB back, as RAR's
+/// default window does: its dictionary is 8 MiB.
+#[test]
+fn the_rar_like_level_5_finds_a_repeat_past_4_mib() {
+    let text = word_text_from(1)[..256 * 1024].to_vec();
+    let other = word_text_from(2)[..256 * 1024].to_vec();
+    // Four mebibytes that pack to almost nothing between the two copies.
+    let filler: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8).collect();
+    let layout = |last: &[u8]| {
+        let mut data = text.clone();
+        data.extend_from_slice(&filler);
+        data.extend_from_slice(last);
+        data
+    };
+    let alone = level_5_archive(text.clone());
+    let repeated = level_5_archive(layout(&text));
+    let fresh = level_5_archive(layout(&other));
+    assert!(
+        repeated + alone / 2 < fresh,
+        "the repeat packed to {repeated} bytes, fresh text to {fresh}, the text alone to {alone}"
     );
 }
