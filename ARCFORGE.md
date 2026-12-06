@@ -64,10 +64,12 @@ In order, on top of the upstream base. The issues are ArcForge's.
 | a53a36dd | rar50: Code a solid chain's binaries by level 3's shortest path | stokaro/arcforge#403 | not offered |
 | 491abfcc | key_cache: Report, stop and share RAR 5 key derivations | stokaro/arcforge#566 | not offered |
 | 6507b524 | rar50: Search a level 5 member in runs side by side in one job | stokaro/arcforge#403 | not offered |
-| d55be24a | rar50: Decode RAR5-compat files with RAR 5's tables | stokaro/arcforge#583 | not offered; upstream has the same bug |
+| d55be24a | rar50: Decode RAR5-compat files with RAR 5's tables | stokaro/arcforge#590 | not offered; upstream has the same bug |
+| c55ac970 | tests: Parse quick-open records up to the padding, not past trailing zeros | none: the test is upstream's (c2e903cc) | not offered; upstream's test fails the same way |
 
 Two more commits follow 6507b524: the CI workflow for this branch and this
-file. d55be24a comes after them, until the next sync moves it before them.
+file. d55be24a and c55ac970 come after them, until the next sync moves them
+before them.
 
 The sync onto `b709d091` dropped "rar50: Write quick-open data under header
 encryption" (stokaro/arcforge#402), which upstream merged as
@@ -255,6 +257,14 @@ in wall time and 0.982 to 1.005 in CPU time, on Linux aarch64 (Docker on
 an 18-CPU Apple silicon machine, load 4.8 to 5.5). On Linux x86_64 under
 cachegrind, testing 16 MiB archives of RAR 5 at m1 and m3 and of RAR 7 at
 m3 retired 124 to 210 more instructions of 275 to 601 million.
+
+"Parse quick-open records up to the padding, not past trailing zeros"
+changes only `quick_open_repeats_every_header_as_finally_written`. The test
+stripped every trailing zero byte of the quick-open data as padding, so a
+record that ended in zero bytes of its own failed it about once in 150
+runs. It now stops only at fewer than 16 zero bytes after the last record,
+which is all the encryption padding can be: 300 runs of the test failed 2
+times before and none after.
 
 ## CI
 
