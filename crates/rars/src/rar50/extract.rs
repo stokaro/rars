@@ -163,8 +163,11 @@ impl FileHeader {
             }
             let keys = key_cache.rar50(password, encryption.salt, encryption.kdf_count)?;
             if let Some(check_value) = encryption.check_value {
-                keys.check_password(&check_value)
-                    .map_err(super::map_rar50_crypto_error)?;
+                keys.check_password(&check_value).map_err(|error| {
+                    // A refused password's key is not kept.
+                    key_cache.forget_rar50(password, encryption.salt, encryption.kdf_count);
+                    super::map_rar50_crypto_error(error)
+                })?;
             }
             Ok(keys)
         }

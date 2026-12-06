@@ -843,6 +843,9 @@ impl From<crate::crypto::rar50::Error> for Error {
                 feature: "encryption",
             };
         }
+        if error == crate::crypto::rar50::Error::Cancelled {
+            return Self::Cancelled;
+        }
         Self::Rar50Crypto(error)
     }
 }
