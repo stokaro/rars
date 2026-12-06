@@ -1394,6 +1394,12 @@ fn probe_members(
 /// 1.2 to 1.5 times, and three of the binaries packed larger, by up to
 /// 0.6%.
 ///
+/// A solid chain codes its members lazily against the history before them,
+/// in runs as well, and the same holds: a solid archive of the eight
+/// binaries took 1.04 to 1.13 times as long at six threads as by shortest
+/// path, for 0.6% fewer bytes. So a solid chain codes such members by
+/// shortest path too, in jobs of their own ([`ShortestJobs`]).
+///
 /// Only a member the plan would code in lazy runs is read, and only from a
 /// source that can be opened ahead of its turn.
 fn members_by_shortest_path(
@@ -1404,7 +1410,12 @@ fn members_by_shortest_path(
     advance: &dyn CompressionProgress,
     error_context: &(dyn Fn(usize, Error) -> Error + Sync),
 ) -> Result<Vec<bool>> {
-    if plan.solid || plan.filter_policy != FilterPolicy::Auto || plan.by_shortest_path().is_none() {
+    // An independent member is planned on its own only under automatic
+    // filters; under the others it goes the way of a solid chain's, in runs
+    // that take the lazy parse alike.
+    if (!plan.solid && plan.filter_policy != FilterPolicy::Auto)
+        || plan.by_shortest_path().is_none()
+    {
         return Ok(Vec::new());
     }
     let search = super::plan::filter_search_bytes() as u64;
@@ -1573,6 +1584,7 @@ fn compress_members_as_planned(
             workspace,
             admission,
             run_filters,
+            shortest_admission,
         } => compress_streaming_members(
             sources,
             &integrity,
@@ -1580,6 +1592,7 @@ fn compress_members_as_planned(
             run_filters,
             workspace,
             admission,
+            shortest_admission.map(|admission| (admission, by_shortest_path.as_slice())),
             resources,
             advance,
             error_context,
@@ -1751,6 +1764,7 @@ fn compress_streaming_members(
     run_filters: bool,
     required: u64,
     admission: u64,
+    by_shortest_path: Option<(u64, &[bool])>,
     resources: &WriterResources,
     advance: &dyn CompressionProgress,
     error_context: &(dyn Fn(usize, Error) -> Error + Sync),
@@ -1763,12 +1777,13 @@ fn compress_streaming_members(
         unreachable!("oversized workspace acquisition must fail");
     }
     let batch_capacity = crate::parallel::threads();
+    let total = integrity
+        .iter()
+        .fold(0u64, |total, &(size, ..)| total.saturating_add(size));
     let runs_per_job = if plan.solid {
         solid_runs_per_job(
             plan,
-            integrity
-                .iter()
-                .fold(0u64, |total, &(size, ..)| total.saturating_add(size)),
+            total,
             admission,
             resources.memory_limit(),
             batch_capacity,
@@ -1787,12 +1802,30 @@ fn compress_streaming_members(
     // instead once its packed bytes have gone out.
     let allowance = resources.allowance();
     if plan.solid {
+        // The planner names shortest-path members only in a chain whose
+        // plan has a shortest path.
+        let shortest = by_shortest_path.and_then(|(admission, members)| {
+            let plan = plan.by_shortest_path()?;
+            let runs_per_job = solid_runs_per_job(
+                &plan,
+                total,
+                admission,
+                resources.memory_limit(),
+                batch_capacity,
+            );
+            Some(ShortestJobs {
+                plan,
+                runs_per_job,
+                members,
+            })
+        });
         compress_solid_chain(
             sources,
             integrity,
             plan,
             run_filters,
             runs_per_job,
+            shortest.as_ref(),
             batch_capacity,
             resources,
             advance,
@@ -2629,6 +2662,8 @@ fn compress_fallback_members(
     if advance.is_cancelled() || resources.is_cancelled() {
         return Err(Error::Cancelled);
     }
+    // Fallback members are independent: the planner names shortest-path
+    // members of these only by their own plans.
     compress_streaming_members(
         sources,
         integrity,
@@ -2636,6 +2671,7 @@ fn compress_fallback_members(
         run_filters,
         required,
         admission,
+        None,
         resources,
         &Remapped {
             first,
@@ -2950,7 +2986,20 @@ fn compress_independent_members(
     Ok(())
 }
 
+/// The members of a solid chain coded by the shortest path rather than the
+/// chain's lazy parse, and how: see `members_by_shortest_path`.
+struct ShortestJobs<'a> {
+    plan: CompressPlan,
+    runs_per_job: usize,
+    members: &'a [bool],
+}
+
 /// One dictionary running through every member in order.
+///
+/// Where `shortest` names members, they are coded in jobs of their own with
+/// its plan, and the rest with `plan`: a job and its wave end where the next
+/// member is of the other kind, so each wave is all of one, and a tree is
+/// handed on only to a job of the same kind.
 #[allow(clippy::too_many_arguments)]
 fn compress_solid_chain(
     sources: &[EntrySource],
@@ -2958,6 +3007,7 @@ fn compress_solid_chain(
     plan: &CompressPlan,
     filter_runs: bool,
     runs_per_job: usize,
+    shortest: Option<&ShortestJobs<'_>>,
     batch_capacity: usize,
     resources: &WriterResources,
     advance: &dyn CompressionProgress,
@@ -2977,6 +3027,25 @@ fn compress_solid_chain(
     // wave its first run is in ends with that run, and it opens after.
     let goes_straight = |stream: &MemberStream| {
         !stream.started && !stream.straight && straight(stream.member, stream.input_size)
+    };
+    let by_shortest_path = |member: usize| {
+        shortest.is_some_and(|shortest| shortest.members.get(member).copied().unwrap_or(false))
+    };
+    let plan_of = |by_shortest_path: bool| match shortest {
+        Some(shortest) if by_shortest_path => (&shortest.plan, shortest.runs_per_job),
+        _ => (plan, runs_per_job),
+    };
+    // The kind of the chain's next bytes from `next` on, if it has any. A
+    // stream is opened for each member in turn, so member `next` is
+    // `streams[next]` once opened.
+    let next_kind = |streams: &[MemberStream], next: usize| {
+        (next..sources.len())
+            .find(|&member| {
+                streams
+                    .get(member)
+                    .map_or(integrity[member].0 > 0, MemberStream::has_more)
+            })
+            .map(by_shortest_path)
     };
     let mut remaining = 0u64;
     let mut placed = 0u64;
@@ -3013,13 +3082,23 @@ fn compress_solid_chain(
         let mut hands_on = false;
         let mut jobs = Vec::with_capacity(batch_capacity);
         let mut opens = false;
-        while jobs.len() < batch_capacity && !opens {
+        // The wave's kind, set by its first job, and whether a job ended where
+        // the next member is of the other kind, which ends the wave too.
+        let mut wave_kind = None;
+        let mut turns = false;
+        while jobs.len() < batch_capacity && !opens && !turns {
             while next < streams.len() && !streams[next].has_more() {
                 next += 1;
             }
             if next == streams.len() {
                 break;
             }
+            let kind = by_shortest_path(streams[next].member);
+            if wave_kind.is_some_and(|wave_kind| wave_kind != kind) {
+                break;
+            }
+            wave_kind = Some(kind);
+            let (plan, runs_per_job) = plan_of(kind);
             let dictionary = plan.encode_options.max_match_distance as u64;
             let len = job_size_bound(plan, runs_per_job, remaining);
             let admitted = loop {
@@ -3090,6 +3169,10 @@ fn compress_solid_chain(
                 let Some(stream) = streams.get_mut(next) else {
                     break;
                 };
+                if by_shortest_path(stream.member) != kind {
+                    turns = true;
+                    break;
+                }
                 opens |= goes_straight(stream);
                 let start = job.data().len();
                 job.append(
@@ -3125,9 +3208,11 @@ fn compress_solid_chain(
             placed = placed.saturating_add(job.data().len() as u64);
             // On one thread the next run is coded in the next wave, and can
             // take this one's tree rather than seed its own, across a
-            // member's end too, since the stream runs on through it.
+            // member's end too, since the stream runs on through it, but not
+            // into a member of the other kind.
             if batch_capacity == 1
                 && !opens
+                && next_kind(&streams, next).is_none_or(|next| next == kind)
                 && next_solid_run_searches_tree(plan, placed, remaining)
                 && wave.hand_on(plan, resources)
             {
@@ -3137,6 +3222,7 @@ fn compress_solid_chain(
             jobs.push(job);
         }
 
+        let (plan, _) = plan_of(wave_kind.unwrap_or(false));
         if filter_runs && !jobs.is_empty() {
             // A solid run can hold many members, each searched on its own.
             choose_run_filters(&mut jobs, plan, resources, advance)?;
@@ -4121,6 +4207,7 @@ mod tests {
             plan,
             filter_runs,
             1,
+            None,
             batch_capacity,
             resources,
             advance,
@@ -7107,6 +7194,173 @@ mod tests {
         assert!(
             code_with(&pair, &plan, 8, Some(tight)) == packed,
             "8 threads"
+        );
+    }
+
+    /// A solid chain at level 3 codes its members that are longer than one
+    /// filter search and do not read as text by shortest path, in jobs of
+    /// their own, and the rest lazily, the same at any thread count: a chain
+    /// of binaries as the shortest path's plan codes it, and a chain of text
+    /// as the lazy parse's does. Where the budget cannot hold the shortest
+    /// path's jobs, the chain is coded lazily rather than refused.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_solid_chain_codes_its_binaries_by_shortest_path_alike_on_any_thread_count() {
+        const KIB: usize = 1024;
+        let dictionary = 256 * KIB;
+        let options = super::super::filter_policy::tuned_encode_options(
+            Some(3),
+            crate::CompressionTuning::RarLike,
+            dictionary as u64,
+        )
+        .unwrap();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Pieces of a few kilobytes of every byte value, at random offsets and
+        // lengths, between random bytes: as machine code has, plenty to match,
+        // and many ways to do it.
+        let noise: Vec<u8> = (0..4 * KIB).map(|_| next() as u8).collect();
+        let mut binary = |len: usize| {
+            let mut out = Vec::with_capacity(len + 512);
+            while out.len() < len {
+                let pick = next() as usize;
+                let at = pick % noise.len();
+                let take = (16 + (pick >> 16) % 300).min(noise.len() - at);
+                out.extend_from_slice(&noise[at..at + take]);
+                for _ in 0..(pick >> 32) % 4 {
+                    out.push(next() as u8);
+                }
+            }
+            out.truncate(len);
+            out
+        };
+        let (code, library) = (binary(320 * KIB), binary(400 * KIB));
+        // A binary that ends where a run does, before text.
+        let whole_runs = binary(2 * run_size_for_distance(dictionary));
+        const WORDS: [&str; 10] = [
+            "solid", "member", "the", "of", "stream", "and", "history", "a", "run", "window",
+        ];
+        let mut text = |len: usize| {
+            let mut out = Vec::with_capacity(len + 16);
+            while out.len() < len {
+                let pick = next();
+                out.extend_from_slice(WORDS[pick as usize % WORDS.len()].as_bytes());
+                out.push(if pick.is_multiple_of(11) { b'\n' } else { b' ' });
+            }
+            out.truncate(len);
+            out
+        };
+        let (first, second) = (text(300 * KIB), text(64 * KIB));
+        let tail = text(10 * KIB);
+        let plan = CompressPlan {
+            algorithm_version: 0,
+            encode_options: options,
+            dictionary_size: dictionary as u64,
+            block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+            solid: true,
+            method: 3,
+            filter_policy: FilterPolicy::Auto,
+            candidates: vec![options],
+            blake2sp: true,
+        };
+        let shortest_plan = plan.by_shortest_path().unwrap();
+        let lazy = options.with_whole_member_shortest_path(None);
+        let lazy_plan = CompressPlan {
+            encode_options: lazy,
+            candidates: vec![lazy],
+            ..plan.clone()
+        };
+        let scratch = crate::scratch::case("level-three-solid-parse-threads");
+        let code_with = |members: &[&Vec<u8>],
+                         plan: &CompressPlan,
+                         threads: usize,
+                         limit: Option<u64>|
+         -> Vec<u8> {
+            let sources: Vec<EntrySource> = members
+                .iter()
+                .map(|data| EntrySource::from_bytes((*data).clone()))
+                .collect();
+            crate::parallel::private_pool(threads).install(|| {
+                super::super::plan::with_filter_search_bytes(256 * KIB, || {
+                    let mut resources = WriterResources::default().with_temp_dir(&*scratch);
+                    if let Some(limit) = limit {
+                        resources = resources.with_memory_limit(limit);
+                    }
+                    let mut coded =
+                        compress_members_reporting(&sources, plan.clone(), &resources, &|_| true)
+                            .unwrap();
+                    let mut packed = Vec::new();
+                    for member in coded.iter_mut() {
+                        member
+                            .packed
+                            .copy_to(&mut packed, &WriterResources::default())
+                            .unwrap();
+                    }
+                    drop(coded);
+                    assert_eq!(resources.workspace_in_use(), 0);
+                    packed
+                })
+            })
+        };
+        let empty = Vec::new();
+        let chain = [&first, &code, &empty, &second, &library, &tail];
+        let one = code_with(&chain, &plan, 1, None);
+        for threads in [2, 3, 8] {
+            assert!(
+                code_with(&chain, &plan, threads, None) == one,
+                "{threads} threads"
+            );
+        }
+        assert!(one != code_with(&chain, &lazy_plan, 1, None));
+        let turn = [&whole_runs, &second, &code];
+        assert!(code_with(&turn, &plan, 1, None) == code_with(&turn, &plan, 8, None));
+        let binaries = [&code, &library];
+        let by_shortest_path = code_with(&binaries, &shortest_plan, 1, None);
+        for threads in [1, 8] {
+            assert!(code_with(&binaries, &plan, threads, None) == by_shortest_path);
+        }
+        assert!(by_shortest_path != code_with(&binaries, &lazy_plan, 1, None));
+        let texts = [&first, &second, &tail];
+        assert!(code_with(&texts, &plan, 8, None) == code_with(&texts, &lazy_plan, 8, None));
+
+        // A budget that holds the lazy jobs but not the shortest path's.
+        let sizes = || chain.iter().map(|data| data.len() as u64);
+        let kinds = [false, true, false, false, true, false];
+        let workspace = |by_shortest_path: &(dyn Fn(usize) -> bool + Sync), limit: u64| {
+            super::super::plan::with_filter_search_bytes(256 * KIB, || {
+                match ExecutionPlan::choosing(
+                    &plan,
+                    sizes(),
+                    by_shortest_path,
+                    &WriterResources::new(limit),
+                )
+                .unwrap()
+                {
+                    ExecutionPlan::Blocks {
+                        workspace,
+                        shortest_admission,
+                        ..
+                    } => (workspace, shortest_admission.is_some()),
+                    _ => panic!("a solid chain is coded in blocks"),
+                }
+            })
+        };
+        let (both, chosen) = workspace(&|index| kinds[index], u64::MAX / 4);
+        let (lazy_only, _) = workspace(&|_| false, u64::MAX / 4);
+        assert!(chosen && both > lazy_only, "{both} {lazy_only}");
+        let tight = both - 1;
+        assert_eq!(workspace(&|index| kinds[index], tight), (lazy_only, false));
+        assert!(
+            code_with(&chain, &plan, 2, Some(tight))
+                == code_with(&chain, &lazy_plan, 2, Some(tight))
         );
     }
 
