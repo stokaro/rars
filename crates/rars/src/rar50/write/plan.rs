@@ -473,6 +473,25 @@ pub(super) struct CompressPlan {
 }
 
 impl CompressPlan {
+    /// The plan a member coded in runs asks to be coded by: this one with the
+    /// search [`EncodeOptions::for_runs`] gives its parse. Block execution uses
+    /// only the encoder options, so the candidates stay as they are. The
+    /// archive is the same either way, so a member is planned without it; see
+    /// `side_by_side_runs` for where it is granted.
+    pub(super) fn for_runs(&self) -> Self {
+        Self {
+            algorithm_version: self.algorithm_version,
+            encode_options: self.encode_options.for_runs(),
+            dictionary_size: self.dictionary_size,
+            block_size: self.block_size,
+            solid: self.solid,
+            method: self.method,
+            filter_policy: self.filter_policy.clone(),
+            candidates: self.candidates.clone(),
+            blake2sp: self.blake2sp,
+        }
+    }
+
     /// This plan with its lazy parse handed to the shortest path it names
     /// ([`EncodeOptions::shortest_path`]), or `None` when it names none.
     pub(super) fn by_shortest_path(&self) -> Option<Self> {
@@ -1080,6 +1099,32 @@ mod tests {
         let (planned, charge) = default_job(5, false, &tight);
         assert!(planned.dictionary_size < settings.dictionary_size);
         assert!(charge <= tight.memory_limit());
+    }
+
+    /// A rar-like level 5 member coded in runs asks to be searched side by
+    /// side ([`EncodeOptions::for_runs`]), which writes the same archive, so
+    /// it is planned and admitted as it would be without; the search is
+    /// granted, and charged, only when its runs are coded.
+    #[test]
+    fn a_rar_like_level_5_member_in_runs_is_planned_as_without_side_by_side() {
+        let resources = WriterResources::with_default_planning(DEFAULT_WRITER_MEMORY_LIMIT);
+        let (settings, _) = tuned_job(5, false, crate::CompressionTuning::RarLike, &resources);
+        assert!(settings.for_runs().encode_options.side_by_side);
+        let in_turn = CompressPlan {
+            encode_options: settings.encode_options.with_side_by_side_runs(false),
+            candidates: vec![settings.encode_options.with_side_by_side_runs(false)],
+            ..settings.clone()
+        };
+        let size = 1 << 30;
+        let member = |settings: &CompressPlan| {
+            let plan =
+                ExecutionPlan::with_resources(settings, [size].into_iter(), &resources).unwrap();
+            plan.members()[0]
+        };
+        let (side_by_side, plain) = (member(&settings), member(&in_turn));
+        assert_eq!(side_by_side.execution, plain.execution);
+        assert_eq!(side_by_side.admission, plain.admission);
+        assert_eq!(side_by_side.workspace, plain.workspace);
     }
 
     #[test]
