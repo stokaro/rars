@@ -310,6 +310,7 @@ impl StrideVerdicts {
 
 /// A sliding histogram over the input, answering for positions in about
 /// increasing order.
+#[derive(Clone)]
 pub(crate) struct NoiseScan {
     counts: [u16; 256],
     /// The sum of the squares of `counts`.
