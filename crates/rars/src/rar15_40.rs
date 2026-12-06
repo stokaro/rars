@@ -867,14 +867,14 @@ impl Archive {
     ) -> Result<Self> {
         options.check_cancelled()?;
         let data: Arc<[u8]> = Arc::from(input.to_vec().into_boxed_slice());
-        Self::parse_shared(data, options, Arc::default())
+        Self::parse_shared(data, options, options.key_cache())
     }
 
     pub fn parse_owned_with_options(
         input: Vec<u8>,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
-        Self::parse_owned_cached(input, options, Arc::default())
+        Self::parse_owned_cached(input, options, options.key_cache())
     }
 
     pub(crate) fn parse_owned_cached(
@@ -950,7 +950,7 @@ impl Archive {
         signature: ArchiveSignature,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
-        Self::parse_path_with_signature_cached(path, signature, options, Arc::default())
+        Self::parse_path_with_signature_cached(path, signature, options, options.key_cache())
     }
 
     /// Reads only the main header of the archive at `signature` in `path`.
@@ -1053,7 +1053,14 @@ impl Archive {
         source: ArchiveSource,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
-        Self::parse_seekable_cached(file, file_len, sfx_offset, source, options, Arc::default())
+        Self::parse_seekable_cached(
+            file,
+            file_len,
+            sfx_offset,
+            source,
+            options,
+            options.key_cache(),
+        )
     }
 
     pub(crate) fn parse_seekable_cached(
@@ -2721,52 +2728,60 @@ fn read_encrypted_header_at(
         let salt = read_header_salt(&prefix, 0)?;
         budget.check_count(offset)?;
         let mut cipher = key_cache.rar30(password, Some(salt))?;
-        let mut first_block = [0u8; 16];
-        first_block.copy_from_slice(&prefix[8..24]);
-        cipher.decrypt_block(&mut first_block);
-        let head_size = u16::from_le_bytes([first_block[5], first_block[6]]) as usize;
-        if head_size < 7 {
-            return Err(first_header_error(
-                first,
-                Error::InvalidHeader("RAR 1.5 block header is too short"),
-            ));
-        }
-        // A u16 wire length rounds to at most 65536, including on 32-bit hosts.
-        let encrypted_header_size = head_size.next_multiple_of(16);
-        let encrypted_start = absolute
-            .checked_add(8)
-            .ok_or(Error::InvalidHeader("RAR 1.5 block offset overflows usize"))?;
-        if encrypted_header_size as u64 > remaining - 8 {
-            return Err(first_header_error(first, Error::TooShort));
-        }
-        budget.admit(head_size, offset)?;
-        let encrypted_rest_start = encrypted_start
-            .checked_add(16)
-            .ok_or(Error::InvalidHeader("RAR 1.5 block offset overflows usize"))?;
-        let encrypted_rest = read_exact_at(file, encrypted_rest_start, encrypted_header_size - 16)?;
-        let mut header = Vec::with_capacity(encrypted_header_size);
-        header.extend_from_slice(&first_block);
-        header.extend_from_slice(&encrypted_rest);
-        // The rounded header minus its first block is a whole number of AES blocks.
-        cipher
-            .decrypt_in_place(&mut header[16..])
-            .expect("rounded header rest is whole blocks");
-        header.truncate(head_size);
+        let decrypted = (|| -> Result<EncryptedHeader> {
+            let mut first_block = [0u8; 16];
+            first_block.copy_from_slice(&prefix[8..24]);
+            cipher.decrypt_block(&mut first_block);
+            let head_size = u16::from_le_bytes([first_block[5], first_block[6]]) as usize;
+            if head_size < 7 {
+                return Err(first_header_error(
+                    first,
+                    Error::InvalidHeader("RAR 1.5 block header is too short"),
+                ));
+            }
+            // A u16 wire length rounds to at most 65536, including on 32-bit hosts.
+            let encrypted_header_size = head_size.next_multiple_of(16);
+            let encrypted_start = absolute
+                .checked_add(8)
+                .ok_or(Error::InvalidHeader("RAR 1.5 block offset overflows usize"))?;
+            if encrypted_header_size as u64 > remaining - 8 {
+                return Err(first_header_error(first, Error::TooShort));
+            }
+            budget.admit(head_size, offset)?;
+            let encrypted_rest_start = encrypted_start
+                .checked_add(16)
+                .ok_or(Error::InvalidHeader("RAR 1.5 block offset overflows usize"))?;
+            let encrypted_rest =
+                read_exact_at(file, encrypted_rest_start, encrypted_header_size - 16)?;
+            let mut header = Vec::with_capacity(encrypted_header_size);
+            header.extend_from_slice(&first_block);
+            header.extend_from_slice(&encrypted_rest);
+            // The rounded header minus its first block is a whole number of AES blocks.
+            cipher
+                .decrypt_in_place(&mut header[16..])
+                .expect("rounded header rest is whole blocks");
+            header.truncate(head_size);
 
-        let mut block =
-            parse_decrypted_header(&header, first).map_err(|e| first_header_error(first, e))?;
-        block.offset = offset;
-        // Parsed add_size is a widened wire u32 and fits both supported widths.
-        let payload_size = block.add_size.unwrap_or(0) as usize;
-        let total_size = 8usize
-            .checked_add(encrypted_header_size)
-            .and_then(|size| size.checked_add(payload_size))
-            .ok_or(Error::InvalidHeader("RAR 1.5 block size overflows usize"))?;
-        Ok(EncryptedHeader {
-            block,
-            header,
-            total_size,
-        })
+            let mut block =
+                parse_decrypted_header(&header, first).map_err(|e| first_header_error(first, e))?;
+            block.offset = offset;
+            // Parsed add_size is a widened wire u32 and fits both supported widths.
+            let payload_size = block.add_size.unwrap_or(0) as usize;
+            let total_size = 8usize
+                .checked_add(encrypted_header_size)
+                .and_then(|size| size.checked_add(payload_size))
+                .ok_or(Error::InvalidHeader("RAR 1.5 block size overflows usize"))?;
+            Ok(EncryptedHeader {
+                block,
+                header,
+                total_size,
+            })
+        })();
+        if first && matches!(decrypted, Err(Error::WrongPasswordOrCorruptData)) {
+            // A key that decrypts the first header to garbage is not kept.
+            key_cache.forget_rar30(password, Some(salt));
+        }
+        decrypted
     }
 }
 

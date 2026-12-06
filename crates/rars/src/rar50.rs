@@ -444,6 +444,14 @@ impl FileHeader {
     /// record carries, without decoding anything. `None` when the file isn't
     /// encrypted or its record has no check value to test against.
     pub fn password_matches(&self, password: &[u8]) -> Result<Option<bool>> {
+        self.password_matches_with(password, &KeyCache::default())
+    }
+
+    /// As [`Self::password_matches`], deriving the key through `keys`: the
+    /// cache an archive's parse was given in
+    /// [`crate::ArchiveReadOptions::keys`] keeps the key for its later reads,
+    /// and its observer sees the derivation.
+    pub fn password_matches_with(&self, password: &[u8], keys: &KeyCache) -> Result<Option<bool>> {
         let Some(check_value) = self
             .encryption
             .as_ref()
@@ -451,9 +459,7 @@ impl FileHeader {
         else {
             return Ok(None);
         };
-        check_value
-            .matches(password, &KeyCache::default())
-            .map(Some)
+        check_value.matches(password, keys).map(Some)
     }
 
     /// Returns the file name with invalid UTF-8 replaced for display only.
@@ -621,14 +627,14 @@ impl Archive {
     ) -> Result<Self> {
         options.check_cancelled()?;
         let data: Arc<[u8]> = Arc::from(input.to_vec().into_boxed_slice());
-        Self::parse_shared(data, options, Arc::default())
+        Self::parse_shared(data, options, options.key_cache())
     }
 
     pub fn parse_owned_with_options(
         input: Vec<u8>,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
-        Self::parse_owned_cached(input, options, Arc::default())
+        Self::parse_owned_cached(input, options, options.key_cache())
     }
 
     pub(crate) fn parse_owned_cached(
@@ -714,7 +720,7 @@ impl Archive {
         signature: ArchiveSignature,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
-        Self::parse_path_with_signature_cached(path, signature, options, Arc::default())
+        Self::parse_path_with_signature_cached(path, signature, options, options.key_cache())
     }
 
     pub(crate) fn parse_path_with_signature_cached(
@@ -865,7 +871,7 @@ impl Archive {
             sfx_offset,
             source,
             options,
-            Arc::default(),
+            options.key_cache(),
         )
     }
 
@@ -2307,8 +2313,11 @@ fn parse_archive_encryption_header(
         let password = password.ok_or(Error::NeedPassword)?;
         let keys = key_cache.rar50(password, record.salt, record.kdf_count)?;
         if let Some(check_value) = record.check_value {
-            keys.check_password(&check_value)
-                .map_err(map_rar50_crypto_error)?;
+            keys.check_password(&check_value).map_err(|error| {
+                // A refused password's key is not kept.
+                key_cache.forget_rar50(password, record.salt, record.kdf_count);
+                map_rar50_crypto_error(error)
+            })?;
         }
         Ok((keys, flags & !1 == 0))
     }
@@ -2401,7 +2410,11 @@ impl PasswordCheckValue {
             let keys = key_cache.rar50(password, self.salt, self.kdf_count)?;
             match keys.check_password(&self.value) {
                 Ok(()) => Ok(true),
-                Err(crate::crypto::rar50::Error::BadPassword) => Ok(false),
+                Err(crate::crypto::rar50::Error::BadPassword) => {
+                    // A refused password's key is not kept.
+                    key_cache.forget_rar50(password, self.salt, self.kdf_count);
+                    Ok(false)
+                }
                 Err(error) => Err(map_rar50_crypto_error(error)),
             }
         }
@@ -2478,6 +2491,7 @@ pub(crate) fn header_password_matches(
             Ok(_) => Ok(true),
             Err(Error::TooShort) if !at_volume_end => Err(Error::TooShort),
             Err(Error::TooShort | Error::InvalidHeader(_) | Error::Crc32Mismatch { .. }) => {
+                key_cache.forget_rar50(password, record.salt, record.kdf_count);
                 Ok(false)
             }
             Err(error) => Err(error),
@@ -2519,8 +2533,11 @@ fn attach_file_crypto(
         }
         let keys = key_cache.rar50(password, encryption.salt, encryption.kdf_count)?;
         if let Some(check_value) = encryption.check_value {
-            keys.check_password(&check_value)
-                .map_err(map_rar50_crypto_error)?;
+            keys.check_password(&check_value).map_err(|error| {
+                // A refused password's key is not kept.
+                key_cache.forget_rar50(password, encryption.salt, encryption.kdf_count);
+                map_rar50_crypto_error(error)
+            })?;
         }
         file.crypto = Some(FileCryptoState {
             keys,
@@ -2622,6 +2639,7 @@ pub(crate) fn map_rar50_crypto_error(error: crate::crypto::rar50::Error) -> Erro
         crate::crypto::rar50::Error::UnalignedInput => {
             Error::InvalidHeader("RAR 5 AES input is not block aligned")
         }
+        crate::crypto::rar50::Error::Cancelled => Error::Cancelled,
     }
 }
 
