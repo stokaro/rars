@@ -67,6 +67,7 @@ pub mod in_flight;
 mod incompressible;
 mod io_util;
 mod key_cache;
+pub use key_cache::{KeyCache, KeyDerivationProgress};
 #[cfg(feature = "write")]
 mod legacy_write;
 mod member;
@@ -376,6 +377,11 @@ pub struct ArchiveReadOptions<'a> {
     pub salvage: bool,
     /// Set by [`Self::with_member_error_handler`].
     pub(crate) member_errors: Option<extraction_control::MemberErrorHandler<'a>>,
+    /// The keys a parse derives its passwords' keys through, and the archive
+    /// keeps for its later reads; see [`KeyCache`]. Unset gives each parse a
+    /// cache of its own. Extraction from a parsed archive uses the archive's
+    /// cache, not this one.
+    pub keys: Option<&'a Arc<KeyCache>>,
 }
 
 impl<'a> ArchiveReadOptions<'a> {
@@ -383,6 +389,18 @@ impl<'a> ArchiveReadOptions<'a> {
     pub fn with_cancellation(mut self, token: &'a ReadCancellation) -> Self {
         self.cancellation = Some(token);
         self
+    }
+
+    /// Derives keys through `keys` and has the archive keep it; see
+    /// [`Self::keys`].
+    pub fn with_keys(mut self, keys: &'a Arc<KeyCache>) -> Self {
+        self.keys = Some(keys);
+        self
+    }
+
+    /// The key cache a parse with these options uses.
+    pub(crate) fn key_cache(&self) -> Arc<KeyCache> {
+        self.keys.cloned().unwrap_or_default()
     }
 
     pub(crate) fn check_cancelled(&self) -> Result<()> {
@@ -2070,7 +2088,7 @@ impl ArchiveReader {
             signature,
             parse_source::ParseSource::Borrowed(input),
             options,
-            Arc::default(),
+            options.key_cache(),
         )
     }
 
@@ -2079,7 +2097,7 @@ impl ArchiveReader {
         input: Vec<u8>,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Archive> {
-        Self::read_owned_cached(input, options, Arc::default())
+        Self::read_owned_cached(input, options, options.key_cache())
     }
 
     fn read_owned_cached(
@@ -2142,7 +2160,7 @@ impl ArchiveReader {
         reader: R,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Archive> {
-        Self::read_reader_cached(reader, options, Arc::default())
+        Self::read_reader_cached(reader, options, options.key_cache())
     }
 
     fn read_reader_cached<R: Read + std::io::Seek + Send + 'static>(
@@ -2178,7 +2196,7 @@ impl ArchiveReader {
         path: impl AsRef<Path>,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Archive> {
-        Self::read_path_cached(path, options, Arc::default())
+        Self::read_path_cached(path, options, options.key_cache())
     }
 
     fn read_path_cached(
@@ -7323,5 +7341,135 @@ mod key_cache_extraction_tests {
         assert_eq!(first, cache.rar50(b"password", [1; 16], 0).unwrap());
         assert_eq!(other_password, cache.rar50(b"other", [1; 16], 0).unwrap());
         assert_eq!(derivations() - before, 4);
+    }
+
+    fn rar50_fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/rar50")
+            .join(name)
+    }
+
+    fn observed(
+        stop: impl Fn(crate::KeyDerivationProgress) -> bool + Send + Sync + 'static,
+    ) -> (
+        crate::KeyCache,
+        Arc<std::sync::Mutex<Vec<crate::KeyDerivationProgress>>>,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cache = {
+            let seen = Arc::clone(&seen);
+            crate::KeyCache::new().with_observer(move |progress| {
+                seen.lock().unwrap().push(progress);
+                if stop(progress) {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            })
+        };
+        (cache, seen)
+    }
+
+    #[test]
+    fn an_observer_sees_a_derivation_from_its_start_to_its_end() {
+        let (cache, seen) = observed(|_| false);
+        let keys = cache.rar50(b"password", [3; 16], 13).unwrap();
+        assert_eq!(
+            keys,
+            crate::crypto::rar50::Rar50Keys::derive(b"password", [3; 16], 13).unwrap()
+        );
+        let seen = seen.lock().unwrap();
+        let total = (1 << 13) + 32;
+        let done: Vec<u64> = seen.iter().map(|progress| progress.done).collect();
+        // The first iteration comes with the start, then 4096 at a time;
+        // the rest of a pass and the 32 after it come before the end.
+        assert_eq!(done, [0, 4097, total]);
+        assert!(seen.iter().all(|progress| progress.total == total));
+        // A cached key is not derived again, so nothing more is seen.
+        drop(seen);
+        let again = cache.rar50(b"password", [3; 16], 13).unwrap();
+        assert_eq!(again, keys);
+    }
+
+    #[test]
+    fn breaking_stops_a_derivation_and_a_later_call_derives_the_key() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (cache, seen) = {
+            let stop = Arc::clone(&stop);
+            observed(move |progress| {
+                progress.done > 0 && stop.load(std::sync::atomic::Ordering::Relaxed)
+            })
+        };
+        let expected = crate::crypto::rar50::Rar50Keys::derive(b"password", [4; 16], 14).unwrap();
+        let before = derivations();
+        let error = cache.rar50(b"password", [4; 16], 14).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        // Stopped at the first report after the start.
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|progress| progress.done)
+                .collect::<Vec<_>>(),
+            [0, 4097]
+        );
+        stop.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(cache.rar50(b"password", [4; 16], 14).unwrap(), expected);
+        assert_eq!(derivations() - before, 2);
+    }
+
+    #[test]
+    fn parses_given_one_cache_derive_a_shared_key_once() {
+        // Every volume of the set has its headers encrypted under one salt.
+        let keys = Arc::new(crate::KeyCache::new());
+        let before = derivations();
+        for part in 1..=3 {
+            let options = ArchiveReadOptions::with_password(b"password").with_keys(&keys);
+            ArchiveReader::read_path_with_options(
+                rar50_fixture(&format!("header_encrypted_stored_multivol.part{part}.rar")),
+                options,
+            )
+            .unwrap();
+        }
+        assert_eq!(derivations() - before, 1);
+        // Without a shared cache each parse derives the key again.
+        let before = derivations();
+        for part in 1..=3 {
+            ArchiveReader::read_path_with_options(
+                rar50_fixture(&format!("header_encrypted_stored_multivol.part{part}.rar")),
+                ArchiveReadOptions::with_password(b"password"),
+            )
+            .unwrap();
+        }
+        assert_eq!(derivations() - before, 3);
+    }
+
+    #[test]
+    fn a_password_checked_through_the_parse_cache_is_not_derived_again_to_read() {
+        let keys = Arc::new(crate::KeyCache::new());
+        let archive = ArchiveReader::read_path_with_options(
+            rar50_fixture("password_aes.rar"),
+            ArchiveReadOptions::default().with_keys(&keys),
+        )
+        .unwrap();
+        let header = match &archive {
+            Archive::Rar50Plus(archive) => archive.files().next().unwrap().clone(),
+            _ => panic!("a RAR 5 archive"),
+        };
+        let before = derivations();
+        assert_eq!(
+            header.password_matches_with(b"password", &keys).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            header.password_matches_with(b"wrong", &keys).unwrap(),
+            Some(false)
+        );
+        assert_eq!(derivations() - before, 2);
+        let before = derivations();
+        archive
+            .extract_to(Some(b"password"), |_| Ok(Box::new(std::io::sink())))
+            .unwrap();
+        assert_eq!(derivations() - before, 0, "the archive keeps the cache");
     }
 }

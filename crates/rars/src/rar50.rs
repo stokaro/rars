@@ -444,6 +444,14 @@ impl FileHeader {
     /// record carries, without decoding anything. `None` when the file isn't
     /// encrypted or its record has no check value to test against.
     pub fn password_matches(&self, password: &[u8]) -> Result<Option<bool>> {
+        self.password_matches_with(password, &KeyCache::default())
+    }
+
+    /// As [`Self::password_matches`], deriving the key through `keys`: the
+    /// cache an archive's parse was given in
+    /// [`crate::ArchiveReadOptions::keys`] keeps the key for its later reads,
+    /// and its observer sees the derivation.
+    pub fn password_matches_with(&self, password: &[u8], keys: &KeyCache) -> Result<Option<bool>> {
         let Some(check_value) = self
             .encryption
             .as_ref()
@@ -451,9 +459,7 @@ impl FileHeader {
         else {
             return Ok(None);
         };
-        check_value
-            .matches(password, &KeyCache::default())
-            .map(Some)
+        check_value.matches(password, keys).map(Some)
     }
 
     /// Returns the file name with invalid UTF-8 replaced for display only.
@@ -2622,6 +2628,7 @@ pub(crate) fn map_rar50_crypto_error(error: crate::crypto::rar50::Error) -> Erro
         crate::crypto::rar50::Error::UnalignedInput => {
             Error::InvalidHeader("RAR 5 AES input is not block aligned")
         }
+        crate::crypto::rar50::Error::Cancelled => Error::Cancelled,
     }
 }
 
