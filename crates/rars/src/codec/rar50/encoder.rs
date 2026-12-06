@@ -549,6 +549,11 @@ pub struct EncodeOptions {
     pub nice_match_length: usize,
     /// How many times the optimal parse prices each block, at least once.
     pub parse_passes: usize,
+    /// Price the optimal parse's first pass against the tables of a quick
+    /// parse of the same block's matches ([`seed_lengths`]) rather than a
+    /// flat guess. Most of what a second pass gains, for a sliver of its
+    /// time.
+    pub seeded_pricing: bool,
     /// Parse greedily: take the best match at each position, searching only
     /// the remembered distances and `max_match_candidates` chain positions,
     /// without looking ahead. The fastest parse there is. Lazy matching and
@@ -558,9 +563,10 @@ pub struct EncodeOptions {
     /// whose matches stay short, as most positions of poorly compressible
     /// data do. At 0 it visits as many nodes as `max_match_candidates`
     /// allows. At 1, a node that does not lengthen the longest match while it
-    /// is shorter than six bytes counts as four of them. At 2, a node that
-    /// does not share the position's first four bytes, a hash collision, also
-    /// ends the search.
+    /// is shorter than six bytes counts as four of them, and before there is
+    /// any match as a third of `max_match_candidates` where that is more. At
+    /// 2, a node that does not share the position's first four bytes, a hash
+    /// collision, also ends the search.
     /// The search is quicker and finds fewer of the rarer matches. Hash
     /// chains ignore it.
     pub tree_impatience: u8,
@@ -613,6 +619,7 @@ impl EncodeOptions {
             optimal_parse: false,
             nice_match_length: NICE_MATCH_LENGTH,
             parse_passes: OPTIMAL_PARSE_PASSES,
+            seeded_pricing: false,
             greedy: false,
             tree_impatience: 0,
             long_chains: false,
@@ -722,6 +729,11 @@ impl EncodeOptions {
 
     pub const fn with_parse_passes(mut self, passes: usize) -> Self {
         self.parse_passes = passes;
+        self
+    }
+
+    pub const fn with_seeded_pricing(mut self, enabled: bool) -> Self {
+        self.seeded_pricing = enabled;
         self
     }
 
@@ -5861,6 +5873,99 @@ fn collect_optimal_matches(
     }
 }
 
+/// The tables a quick parse of `block` codes to, for the optimal parse's
+/// first pass to price against when [`EncodeOptions::seeded_pricing`] asks
+/// for it, and `None` otherwise or without a collected match.
+///
+/// The quick parse walks the matches the parse itself will price: at each
+/// position it takes the longest a remembered distance reaches if that is
+/// within a byte of the longest collected match, otherwise the collected
+/// match unless the next position's is more than a byte longer, otherwise
+/// a literal. Its symbols land where the optimal parse's will, near enough
+/// that one pass priced against them comes close to two passes, the first
+/// at a flat guess. It reads only the block's own matches, so the seed is
+/// the same however the blocks are spread over threads, and it counts
+/// symbols as it goes rather than holding its tokens.
+///
+/// What it holds is a few KiB a block whatever the block's length: the
+/// frequencies while it counts, then the lengths while the pass prices
+/// against them, as a second pass holds the first one's. The writer charges
+/// every parse a fixed 3 MiB beside what it charges per byte
+/// (`lz_workspace`), which covers that.
+fn seed_lengths(
+    combined: &[u8],
+    block: Range<usize>,
+    options: EncodeOptions,
+    matches: &BlockMatches,
+    filters: &[EncodeFilter],
+    distance_size: usize,
+    allowance: &Allowance,
+) -> Result<Option<OwnedLengths>> {
+    if !options.seeded_pricing || matches.runs.is_empty() {
+        return Ok(None);
+    }
+    let span = block.len();
+    // The longest collected match at `index` that its distance can code, or
+    // (0, 0).
+    let collected = |index: usize| -> (usize, usize) {
+        let runs =
+            &matches.runs[matches.starts[index] as usize..matches.starts[index + 1] as usize];
+        match runs.last() {
+            Some(&(length, distance)) => {
+                let (length, distance) = ((length as usize).min(span - index), distance as usize);
+                if length >= 4 && length >= 2 + super::length_bonus(distance) {
+                    (length, distance)
+                } else {
+                    (0, 0)
+                }
+            }
+            None => (0, 0),
+        }
+    };
+    let mut reps = [0usize; 4];
+    let mut index = 0;
+    let quick = std::iter::from_fn(|| {
+        if index >= span {
+            return None;
+        }
+        let at = block.start + index;
+        let (mut length, mut distance) = collected(index);
+        let mut repeat = (0, 0);
+        for &earlier in &reps {
+            if earlier == 0 || earlier > at {
+                continue;
+            }
+            let limit = (span - index).min(MAX_ENCODER_MATCH_LENGTH);
+            let reach = combined[at..at + limit]
+                .iter()
+                .zip(&combined[at - earlier..])
+                .take_while(|(a, b)| a == b)
+                .count();
+            if reach > repeat.0 {
+                repeat = (reach, earlier);
+            }
+        }
+        let by_repeat = repeat.0 >= 2 && repeat.0 + 1 >= length;
+        if by_repeat {
+            (length, distance) = repeat;
+        } else if length != 0 && index + 1 < span && collected(index + 1).0 > length + 1 {
+            length = 0;
+        }
+        if length == 0 {
+            index += 1;
+            return Some(EncodeToken::Literal(combined[at]));
+        }
+        match reps.iter().position(|&earlier| earlier == distance) {
+            Some(slot) => reps[..=slot].rotate_right(1),
+            None => reps.rotate_right(1),
+        }
+        reps[0] = distance;
+        index += length;
+        Some(EncodeToken::Match { length, distance })
+    });
+    table_lengths_for_stream(quick, filters, distance_size, allowance).map(Some)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_single_pass_block(
     combined: &[u8],
@@ -5875,12 +5980,24 @@ fn encode_single_pass_block(
 ) -> Result<Buffer<u8>> {
     let span = block.len();
     let mut tokens = Buffer::new(allowance);
+    let seed = seed_lengths(
+        combined,
+        block.clone(),
+        options,
+        &matches,
+        NO_RECORDS,
+        distance_size,
+        allowance,
+    )?;
+    let seed_prices = seed.as_ref().map(|lengths| TokenPrices {
+        lengths: lengths.slices(),
+    });
     price_optimal_tokens::<PackedToken, true>(
         combined,
         block,
         options,
         distance_size,
-        None,
+        seed_prices.as_ref(),
         matches,
         &mut OptimalWorkspace::new(allowance),
         &mut tokens,
@@ -6146,14 +6263,26 @@ fn optimal_tokens_for_matches<'a>(
     } = scratch;
     let allowance = &workspace.price.allowance();
     // The prices come from the Huffman tables, and the tables come from
-    // the parse, so the first pass has to guess. Each pass after it prices
-    // against what the pass before actually produced.
+    // the parse, so the first pass has to guess, or take a quick parse's.
+    // Each pass after it prices against what the pass before produced.
+    let seed = seed_lengths(
+        combined,
+        block.clone(),
+        options,
+        matches,
+        initial_filters,
+        distance_size,
+        allowance,
+    )?;
+    let seed_prices = seed.as_ref().map(|lengths| TokenPrices {
+        lengths: lengths.slices(),
+    });
     price_optimal_tokens::<EncodeToken, false>(
         combined,
         block.clone(),
         options,
         distance_size,
-        None,
+        seed_prices.as_ref(),
         matches,
         workspace,
         tokens,

@@ -277,6 +277,65 @@ fn bounded_reader_admits_input_before_reading_and_releases_on_errors() {
     assert_eq!(allowance.used(), 0);
 }
 
+/// Words drawn from a small vocabulary, as `count` bytes of text.
+fn vocabulary_text(count: usize) -> Vec<u8> {
+    const WORDS: [&str; 24] = [
+        "archive", "member", "header", "volume", "window", "stream", "solid", "filter", "length",
+        "table", "block", "distance", "the", "and", "in", "to", "is", "of", "match", "tree",
+        "parse", "price", "seed", "pass",
+    ];
+    let mut state = 0x2545_f491u32;
+    let mut text = Vec::with_capacity(count + 16);
+    while text.len() < count {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        text.extend_from_slice(WORDS[(state % WORDS.len() as u32) as usize].as_bytes());
+        text.push(if state.is_multiple_of(11) {
+            b'\n'
+        } else {
+            b' '
+        });
+    }
+    text.truncate(count);
+    text
+}
+
+/// One pass priced against a quick parse of the block's own matches packs
+/// word text smaller than one pass at the flat first guess, and decodes.
+/// So does a second pass after it, with a filter ahead of the block.
+#[test]
+fn a_seeded_pricing_pass_packs_smaller_than_a_flat_one() {
+    let data = vocabulary_text(3 * LZ_BLOCK_SIZE + 1000);
+    let options = EncodeOptions::new(12)
+        .with_optimal_parse(true)
+        .with_nice_match_length(128)
+        .with_tree_impatience(1)
+        .with_parse_passes(1);
+    let flat = encode_lz_member_with_options(&data, 0, options).unwrap();
+    let seeded =
+        encode_lz_member_with_options(&data, 0, options.with_seeded_pricing(true)).unwrap();
+    assert!(
+        seeded.len() < flat.len(),
+        "seeded {} bytes, flat {}",
+        seeded.len(),
+        flat.len()
+    );
+    assert_eq!(decode_lz(&seeded, 0, data.len()).unwrap(), data);
+
+    let two = options.with_parse_passes(2).with_seeded_pricing(true);
+    let filters = [crate::FilterSpec::whole(crate::FilterKind::Delta {
+        channels: 1,
+    })];
+    let packed = Unpack50Encoder::with_options(two)
+        .encode_member_with_filters(&data, 0, &filters)
+        .unwrap();
+    let decoded = Unpack50Decoder::new()
+        .decode_member(&packed, 0, data.len(), false, DecodeMode::Lz)
+        .unwrap();
+    assert!(decoded == data, "the filtered member decodes otherwise");
+}
+
 #[test]
 fn a_single_pass_parse_prices_under_a_limited_allowance() {
     // Pricing once grows its token buffer under the member's allowance, which
