@@ -392,6 +392,7 @@ mod native {
         options: ArchiveReadOptions<'static>,
         password: Option<Vec<u8>>,
         scratch: Option<Rar50Scratch>,
+        keys: Option<Arc<crate::KeyCache>>,
     }
 
     impl OwnedOptions {
@@ -402,10 +403,12 @@ mod native {
                     cancellation: None,
                     rar50_scratch: None,
                     member_errors: None,
+                    keys: None,
                     ..options
                 },
                 password: options.password.map(<[u8]>::to_vec),
                 scratch: options.rar50_scratch.cloned(),
+                keys: options.keys.cloned(),
             }
         }
 
@@ -414,6 +417,7 @@ mod native {
                 password: self.password.as_deref(),
                 rar50_scratch: self.scratch.as_ref(),
                 cancellation: Some(cancellation),
+                keys: self.keys.as_ref(),
                 ..self.options
             }
         }
