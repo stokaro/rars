@@ -606,8 +606,10 @@ pub struct ShortestPath {
 /// How many positions the optimal parse searches side by side at once, at
 /// most ([`match_finder::TreeMatchFinder::side_by_side_stretch`]). Each
 /// stretch ends with every thread waiting for the slowest, so a longer one
-/// waits less often; it holds its matches until the blocks take them.
-pub(crate) const SIDE_BY_SIDE_SPAN: usize = 128 << 10;
+/// waits less often; it holds its matches until the blocks take them. With
+/// stretches half as long, which hold 18 MiB less, level 5 took 8% more
+/// wall time over the #403 bench's word text on six threads.
+pub(crate) const SIDE_BY_SIDE_SPAN: usize = 256 << 10;
 
 impl EncodeOptions {
     pub const fn new(max_match_candidates: usize) -> Self {
