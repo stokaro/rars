@@ -10,6 +10,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 const MAX_KDF_COUNT_LOG: u8 = 24;
 
+/// Iterations between two calls of a derivation's observer: about 0.3 ms of
+/// work in a release build on a current desktop processor, so a caller can
+/// stop even a 2^24 derivation at once.
+const OBSERVED_ITERATIONS: u32 = 4096;
+
 type HmacSha256 = Hmac<Sha256>;
 
 thread_local! {
@@ -18,19 +23,45 @@ thread_local! {
 
 impl Rar50Keys {
     pub fn derive(password: &[u8], salt: [u8; 16], kdf_count_log: u8) -> Result<Self> {
+        Self::derive_observed(password, salt, kdf_count_log, &mut |_, _| {
+            std::ops::ControlFlow::Continue(())
+        })
+    }
+
+    /// As [`Self::derive`], calling `observe` with the iterations done and
+    /// in all before the first iteration, about every 4096 iterations and
+    /// when done. [`std::ops::ControlFlow::Break`] stops the derivation with
+    /// [`Error::Cancelled`].
+    pub(crate) fn derive_observed(
+        password: &[u8],
+        salt: [u8; 16],
+        kdf_count_log: u8,
+        observe: &mut dyn FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+    ) -> Result<Self> {
         if kdf_count_log > MAX_KDF_COUNT_LOG {
             return Err(Error::KdfCountTooLarge);
         }
         DERIVATIONS.with(|count| count.set(count.get() + 1));
         #[cfg(test)]
-        let keys = test_memo::derive(password, salt, kdf_count_log);
+        let keys = test_memo::derive(password, salt, kdf_count_log, observe);
         #[cfg(not(test))]
-        let keys = Self::compute(password, salt, kdf_count_log);
-        Ok(keys)
+        let keys = Self::compute(password, salt, kdf_count_log, observe);
+        keys
     }
 
-    fn compute(password: &[u8], salt: [u8; 16], kdf_count_log: u8) -> Self {
+    fn compute(
+        password: &[u8],
+        salt: [u8; 16],
+        kdf_count_log: u8,
+        observe: &mut dyn FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+    ) -> Result<Self> {
         let password = crate::crypto::clamp_password(password);
+        // The first iteration is the one `Pbkdf2Rounds::new` makes.
+        let total = u64::from(1u32 << kdf_count_log) + 32;
+        let mut done = 1;
+        if observe(0, total).is_break() {
+            return Err(Error::Cancelled);
+        }
 
         let mut rounds = Pbkdf2Rounds::new(password, salt);
         let mut accumulator = rounds.u;
@@ -38,14 +69,30 @@ impl Rar50Keys {
         let mut iterations = (1u32 << kdf_count_log) - 1;
 
         for tap in &mut taps {
-            for _ in 0..iterations {
-                rounds.next();
-                for (acc, word) in accumulator.iter_mut().zip(rounds.u) {
-                    *acc ^= word;
+            let mut left = iterations;
+            while left > 0 {
+                let step = left.min(OBSERVED_ITERATIONS);
+                for _ in 0..step {
+                    rounds.next();
+                    for (acc, word) in accumulator.iter_mut().zip(rounds.u) {
+                        *acc ^= word;
+                    }
+                }
+                left -= step;
+                done += u64::from(step);
+                if step == OBSERVED_ITERATIONS && observe(done, total).is_break() {
+                    accumulator.zeroize();
+                    taps.zeroize();
+                    return Err(Error::Cancelled);
                 }
             }
             *tap = accumulator;
             iterations = 16;
+        }
+        if observe(total, total).is_break() {
+            accumulator.zeroize();
+            taps.zeroize();
+            return Err(Error::Cancelled);
         }
 
         let mut result = Self {
@@ -62,7 +109,7 @@ impl Rar50Keys {
         }
         accumulator.zeroize();
         taps.zeroize();
-        result
+        Ok(result)
     }
 
     /// Verifies the password against a stored check record, unless the record
@@ -131,9 +178,14 @@ mod test_memo {
 
     static RECENT: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
-    pub(super) fn derive(password: &[u8], salt: [u8; 16], kdf_count_log: u8) -> Rar50Keys {
+    pub(super) fn derive(
+        password: &[u8],
+        salt: [u8; 16],
+        kdf_count_log: u8,
+        observe: &mut dyn FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+    ) -> super::Result<Rar50Keys> {
         if kdf_count_log < crate::crypto::rar50::WRITE_KDF_COUNT_LOG {
-            return Rar50Keys::compute(password, salt, kdf_count_log);
+            return Rar50Keys::compute(password, salt, kdf_count_log, observe);
         }
         let hit = RECENT
             .lock()
@@ -142,15 +194,15 @@ mod test_memo {
             .find(|entry| entry.0 == password && entry.1 == salt && entry.2 == kdf_count_log)
             .map(|entry| entry.3.clone());
         if let Some(keys) = hit {
-            return keys;
+            return Ok(keys);
         }
-        let keys = Rar50Keys::compute(password, salt, kdf_count_log);
+        let keys = Rar50Keys::compute(password, salt, kdf_count_log, observe)?;
         let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
         if recent.len() == ENTRIES {
             recent.remove(0);
         }
         recent.push((password.to_vec(), salt, kdf_count_log, keys.clone()));
-        keys
+        Ok(keys)
     }
 }
 
