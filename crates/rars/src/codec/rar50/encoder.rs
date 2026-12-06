@@ -577,6 +577,13 @@ pub struct EncodeOptions {
     /// [`EncodeOptions::for_whole_member`]). `None` parses every member
     /// lazily.
     pub whole_member_shortest_path: Option<ShortestPath>,
+    /// Let the optimal parse search a block's positions side by side, split
+    /// between threads by hash. The descents find what they find one at a
+    /// time, so the archive is the same at any thread count.
+    pub side_by_side: bool,
+    /// Search a member coded in runs side by side (see
+    /// [`EncodeOptions::for_runs`]).
+    pub side_by_side_runs: bool,
 }
 
 /// What a lazy parse over long chains sets differently from the shortest
@@ -589,6 +596,12 @@ pub struct ShortestPath {
     /// The lookahead of the lazy parse that screens filters for it.
     pub lazy_lookahead: usize,
 }
+
+/// How many positions the optimal parse searches side by side at once, at
+/// most ([`match_finder::TreeMatchFinder::side_by_side_stretch`]). Each
+/// stretch ends with every thread waiting for the slowest, so a longer one
+/// waits less often; it holds its matches until the blocks take them.
+pub(crate) const SIDE_BY_SIDE_SPAN: usize = 128 << 10;
 
 impl EncodeOptions {
     pub const fn new(max_match_candidates: usize) -> Self {
@@ -604,6 +617,8 @@ impl EncodeOptions {
             tree_impatience: 0,
             long_chains: false,
             whole_member_shortest_path: None,
+            side_by_side: false,
+            side_by_side_runs: false,
         }
     }
 
@@ -660,6 +675,33 @@ impl EncodeOptions {
         } else {
             // Decided: a caller that asks again need not count the bytes.
             self.with_whole_member_shortest_path(None)
+        }
+    }
+
+    pub const fn with_side_by_side(mut self, enabled: bool) -> Self {
+        self.side_by_side = enabled;
+        self
+    }
+
+    pub const fn with_side_by_side_runs(mut self, enabled: bool) -> Self {
+        self.side_by_side_runs = enabled;
+        self
+    }
+
+    /// The options a member coded in runs is coded with: these, searched side
+    /// by side where [`Self::side_by_side_runs`] asks for it.
+    ///
+    /// A member too large to code whole is cut into runs. Jobs of one run
+    /// each, side by side, seed a tree from the dictionary before each run,
+    /// which at level 5 costs up to a fifth of the member's CPU time. A job
+    /// that searches side by side spreads its search and pricing over the
+    /// threads itself, so fewer jobs seed fewer trees. The archive is the
+    /// same either way.
+    pub(crate) fn for_runs(self) -> Self {
+        if self.side_by_side_runs && self.optimal_parse {
+            self.with_side_by_side(true).with_side_by_side_runs(false)
+        } else {
+            self
         }
     }
 
@@ -2082,10 +2124,8 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
     let mut blocks = blocks.peekable();
     // Takes blocks while they fit `room`, and one anyway when `at_least_one`,
     // so a lone block larger than the room still makes progress.
-    let mut collect = |collector: &mut OptimalCollector,
-                       room: usize,
-                       at_least_one: bool|
-     -> Result<Collected<R>> {
+    type Taken<R> = Vec<(std::ops::Range<usize>, R, bool)>;
+    let mut take = |room: usize, at_least_one: bool| -> Taken<R> {
         let mut batch = Vec::new();
         let mut bytes = 0usize;
         while let Some((block, _, _)) = blocks.peek() {
@@ -2095,10 +2135,25 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
             }
             let (block, records, is_last) = blocks.next().expect("peeked");
             bytes += len;
+            batch.push((block, records, is_last));
+        }
+        batch
+    };
+    let collect = |collector: &mut OptimalCollector, taken: Taken<R>| -> Result<Collected<R>> {
+        let mut batch = Vec::with_capacity(taken.len());
+        for (block, records, is_last) in taken {
             let matches = collector.collect(combined, block.clone(), options)?;
             batch.push((block, records, is_last, matches));
         }
         Ok(batch)
+    };
+    let search = |collector: &mut OptimalCollector, taken: &Taken<R>| -> Result<()> {
+        match taken.last() {
+            Some((block, _, _)) => {
+                collector.search_through(combined, taken[0].0.start, block.end, options)
+            }
+            None => Ok(()),
+        }
     };
     let price =
         |(block, records, is_last, matches): (std::ops::Range<usize>, R, bool, BlockMatches)| {
@@ -2146,17 +2201,95 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
             Ok::<_, Error>((block, packed))
         };
 
-    let mut pending = collect(collector, PIPELINED_BLOCK_BYTES / 2, true)?;
-    while !pending.is_empty() {
-        let held: usize = pending
+    let held = |collected: &Collected<R>| -> usize {
+        collected
             .iter()
             .map(|(block, _, _, _)| block.end - block.start)
-            .sum();
+            .sum()
+    };
+    if collector.searches_ahead(options) {
+        // A collector that searches side by side keeps three batches in
+        // flight, a third of the pipe each: it collects one on this thread
+        // while the other threads search the stretches of the next and price
+        // the one before. A block's matches do not depend on when its
+        // stretch was searched, so the output is the same.
+        let third = PIPELINED_BLOCK_BYTES / 3;
+        let bytes = |taken: &Taken<R>| -> usize {
+            taken
+                .iter()
+                .map(|(block, _, _)| block.end - block.start)
+                .sum()
+        };
+        let mut pending: Collected<R> = Vec::new();
+        let mut next: Taken<R> = Vec::new();
+        loop {
+            if pending.is_empty() {
+                if next.is_empty() {
+                    next = take(third, true);
+                    search(collector, &next)?;
+                }
+                if next.is_empty() {
+                    return Ok(());
+                }
+                pending = collect(collector, std::mem::take(&mut next))?;
+                next = take(
+                    PIPELINED_BLOCK_BYTES
+                        .saturating_sub(held(&pending))
+                        .min(third),
+                    false,
+                );
+                search(collector, &next)?;
+            }
+            let in_flight = held(&pending) + bytes(&next);
+            let after = take(
+                PIPELINED_BLOCK_BYTES.saturating_sub(in_flight).min(third),
+                false,
+            );
+            let blocks: Vec<std::ops::Range<usize>> =
+                next.iter().map(|(block, _, _)| block.clone()).collect();
+            let span = match (after.first(), after.last()) {
+                (Some((first, _, _)), Some((last, _, _))) => first.start..last.end,
+                _ => 0..0,
+            };
+            let ((collected, searched), (packed, failure)) = crate::parallel::join(
+                || match collector.collect_beside_search(combined, &blocks, span, options) {
+                    Some((matches, searched)) => (
+                        matches.map(|matches| {
+                            next.into_iter()
+                                .zip(matches)
+                                .map(|((block, records, is_last), matches)| {
+                                    (block, records, is_last, matches)
+                                })
+                                .collect()
+                        }),
+                        Some(searched),
+                    ),
+                    None => (collect(collector, next), None),
+                },
+                || crate::parallel::map_prefix(pending, price),
+            );
+            for (block, packed) in packed {
+                emit(block, packed)?;
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            pending = collected?;
+            match searched {
+                Some(searched) => collector.extend_ahead(searched?),
+                None => search(collector, &after)?,
+            }
+            next = after;
+        }
+    }
+    let mut pending = collect(collector, take(PIPELINED_BLOCK_BYTES / 2, true))?;
+    while !pending.is_empty() {
         let room = PIPELINED_BLOCK_BYTES
-            .saturating_sub(held)
+            .saturating_sub(held(&pending))
             .min(PIPELINED_BLOCK_BYTES / 2);
+        let taken = take(room, false);
         let (collected, (packed, failure)) = crate::parallel::join(
-            || collect(collector, room, false),
+            || collect(collector, taken),
             || crate::parallel::map_prefix(pending, price),
         );
         for (block, packed) in packed {
@@ -2167,7 +2300,7 @@ fn pipelined_optimal_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
         }
         pending = collected?;
         if pending.is_empty() {
-            pending = collect(collector, PIPELINED_BLOCK_BYTES / 2, true)?;
+            pending = collect(collector, take(PIPELINED_BLOCK_BYTES / 2, true))?;
         }
     }
     Ok(())
@@ -2264,6 +2397,26 @@ fn unfiltered_payload_bytes(options: EncodeOptions, bytes: u64) -> u64 {
     let distance_bits = distance_slot_bit_count_valid(distance_slot) as u64;
     let bits_per_byte = 15u64.max((3 * 15 + distance_bits.saturating_sub(4)).div_ceil(4));
     bytes.saturating_mul(bits_per_byte).div_ceil(8)
+}
+
+/// What a collector that searches side by side ([`EncodeOptions::side_by_side`])
+/// holds besides a block job's parse: the matches of up to two stretches
+/// beyond those of the blocks in flight, one reaching past them and one
+/// taken apart, at up to [`match_finder::TREE_MAX_RUNS`] runs and a count a
+/// position, which positions of the blocks in flight are searched, each
+/// stretch's table of hash owners, and the tree links a stretch sets aside.
+pub(crate) fn side_by_side_workspace(options: EncodeOptions) -> u64 {
+    if !options.side_by_side {
+        return 0;
+    }
+    let position = match_finder::TREE_MAX_RUNS * size_of::<(u32, u32)>()
+        + size_of::<u32>()
+        + size_of::<bool>();
+    let stretches = 2 * SIDE_BY_SIDE_SPAN * position;
+    let searched = PIPELINED_BLOCK_BYTES * size_of::<bool>();
+    let owners = 3 * match_finder::SideBySide::OWNER_BYTES;
+    let aside = Rar50TreeMatchFinder::aside_bytes(SIDE_BY_SIDE_SPAN);
+    (stretches + searched + owners + aside) as u64
 }
 
 /// Workspace for an unfiltered one-pass parse whose collector is a tree.
@@ -2628,6 +2781,7 @@ fn collector_at(
                 finder: CollectorFinder::Packed(finder),
                 noise: NoiseScan::with_cells(at),
                 journal: None,
+                ahead: None,
                 scratch: ParseScratch::new(allowance),
             })
         }
@@ -2676,6 +2830,24 @@ struct BlockMatches {
     commits: Buffer<match_finder::CommittedMatch>,
 }
 
+impl BlockMatches {
+    /// Room for the matches of `span` positions, up to `runs` a position.
+    ///
+    /// The tree reports up to `TREE_MAX_RUNS` runs a position, and its
+    /// whole bound is reserved, so the list is never copied as it grows: a
+    /// copy would hold the old list and the new one at once. Pages the runs
+    /// never reach are never touched. The other finders' lists start at one
+    /// run per position, which is where data that matches at all lands, so
+    /// the common case grows them once.
+    fn with_room(span: usize, runs: usize, allowance: &Allowance) -> Result<Self> {
+        Ok(Self {
+            runs: Buffer::with_capacity(span.saturating_mul(runs), allowance)?,
+            starts: Buffer::with_capacity(span + 1, allowance)?,
+            commits: Buffer::new(allowance),
+        })
+    }
+}
+
 /// One match finder for a member's whole optimal parse, and the walk that asks
 /// it about each block once.
 ///
@@ -2697,6 +2869,8 @@ struct OptimalCollector {
     /// Where the tree's descents start being journaled, and the journal, for
     /// a tree handed on to the next run ([`Self::hand_on_from`]).
     journal: Option<(usize, match_finder::TreeJournal)>,
+    /// The tree's matches searched side by side ahead of the blocks.
+    ahead: Option<Ahead>,
     /// What the optimal parse of its blocks works in, when they are priced
     /// on the collector's thread rather than pipelined.
     scratch: ParseScratch,
@@ -2731,6 +2905,7 @@ fn packed_collector_preserves_frontiers_across_committed_interiors_and_blocks() 
         ),
         noise: NoiseScan::with_cells(start),
         journal: None,
+        ahead: None,
         scratch: ParseScratch::new(&allowance),
     };
     for block in [
@@ -3119,6 +3294,7 @@ impl OptimalCollector {
                 finder: CollectorFinder::Packed(finder),
                 noise: NoiseScan::with_cells(start),
                 journal: None,
+                ahead: None,
                 scratch: ParseScratch::new(allowance),
             });
         }
@@ -3129,6 +3305,7 @@ impl OptimalCollector {
             )?),
             noise: NoiseScan::with_cells(start),
             journal: None,
+            ahead: None,
             scratch: ParseScratch::new(allowance),
         })
     }
@@ -3159,6 +3336,7 @@ impl OptimalCollector {
             finder: CollectorFinder::Tree(tree, stretches),
             noise: NoiseScan::with_cells(start),
             journal: None,
+            ahead: None,
             scratch: ParseScratch::new(allowance),
         })
     }
@@ -3221,22 +3399,11 @@ impl OptimalCollector {
             CollectorFinder::Tree(finder, _) => finder.allowance(),
             CollectorFinder::Chains(finder) => finder.allowance(),
         };
-        let span = block.end - block.start;
-        // The tree reports up to `TREE_MAX_RUNS` runs a position, and its
-        // whole bound is reserved, so the list is never copied as it grows:
-        // a copy would hold the old list and the new one at once. Pages the
-        // runs never reach are never touched. The other finders' lists start
-        // at one run per position, which is where data that matches at all
-        // lands, so the common case grows them once.
         let runs = match &self.finder {
-            CollectorFinder::Tree(..) => span.saturating_mul(match_finder::TREE_MAX_RUNS),
-            _ => span,
+            CollectorFinder::Tree(..) => match_finder::TREE_MAX_RUNS,
+            _ => 1,
         };
-        let mut matches = BlockMatches {
-            runs: Buffer::with_capacity(runs, &allowance)?,
-            starts: Buffer::with_capacity(span + 1, &allowance)?,
-            commits: Buffer::new(&allowance),
-        };
+        let mut matches = BlockMatches::with_room(block.end - block.start, runs, &allowance)?;
         if let CollectorFinder::Packed(finder) = &mut self.finder {
             finder.collect_block(
                 combined,
@@ -3257,6 +3424,32 @@ impl OptimalCollector {
         // over the position this one was found at, it looks the match up in
         // `commits` instead; see [`match_finder::CommittedMatch`].
         let mut committed_through = block.start;
+        if self.searches_ahead(options) {
+            let OptimalCollector {
+                finder,
+                noise,
+                journal,
+                ahead,
+                ..
+            } = self;
+            let CollectorFinder::Tree(tree, stretches) = finder else {
+                unreachable!("only a tree searches side by side");
+            };
+            let ahead = ahead.get_or_insert_with(|| Ahead::new(noise));
+            collect_ahead(
+                TreeUse::Exclusive(tree),
+                stretches,
+                journal,
+                noise,
+                &mut ahead.queue,
+                combined,
+                block,
+                options,
+                &mut matches,
+            )?;
+            matches.starts.push_admitted(matches.runs.len() as u32);
+            return Ok(matches);
+        }
         for pos in block.clone() {
             matches.starts.push_admitted(matches.runs.len() as u32);
             let searching = pos >= committed_through && options.max_match_candidates != 0;
@@ -3370,6 +3563,359 @@ impl OptimalCollector {
         matches.starts.push_admitted(matches.runs.len() as u32);
         Ok(matches)
     }
+}
+
+/// Searches a stretch of positions from `pos` side by side, stopping at
+/// `end`.
+fn search_ahead(
+    tree: &mut Rar50TreeMatchFinder,
+    noise: &mut NoiseScan,
+    combined: &[u8],
+    pos: usize,
+    end: usize,
+    options: EncodeOptions,
+) -> Result<SearchAhead> {
+    let cut = options.tree_cut();
+    let nice = options.nice();
+    let positions = pos..(pos + tree.side_by_side_stretch(SIDE_BY_SIDE_SPAN)).min(end);
+    let mut wanted = Buffer::with_capacity(positions.len(), &tree.allowance())?;
+    for pos in positions.clone() {
+        wanted.push_admitted(combined.len() - pos >= 4 && !noise.skips(combined, pos));
+    }
+    let shares = if crate::parallel::may_nest() {
+        crate::parallel::threads()
+    } else {
+        1
+    };
+    let found = tree.matches_side_by_side(
+        combined,
+        positions.clone(),
+        &wanted,
+        &|pos| (combined.len() - pos).min(nice),
+        &|pos| pos.min(options.max_match_distance),
+        cut,
+        shares,
+    )?;
+    Ok(SearchAhead {
+        positions,
+        wanted,
+        found,
+    })
+}
+
+/// Searches side by side from `from`, a stretch at a time, until the
+/// stretches reach `through`, and stops at `journaled_from`, where the
+/// descents go in on the collector's thread in order.
+#[allow(clippy::too_many_arguments)]
+fn search_stretches(
+    tree: &mut Rar50TreeMatchFinder,
+    noise: &mut NoiseScan,
+    combined: &[u8],
+    mut from: usize,
+    through: usize,
+    journaled_from: usize,
+    options: EncodeOptions,
+) -> Result<Vec<SearchAhead>> {
+    let through = through.min(journaled_from);
+    let mut found = Vec::new();
+    while from < through {
+        let next = search_ahead(tree, noise, combined, from, journaled_from, options)?;
+        from = next.positions.end;
+        found.push(next);
+    }
+    Ok(found)
+}
+
+impl OptimalCollector {
+    /// Whether the collector searches its tree side by side ahead of the
+    /// blocks ([`EncodeOptions::side_by_side`]). On one thread it descends in
+    /// order instead, which finds the same matches and saves keeping them
+    /// aside. Once it has searched ahead it goes on doing so, so that no
+    /// position goes in twice.
+    fn searches_ahead(&self, options: EncodeOptions) -> bool {
+        options.side_by_side
+            && matches!(&self.finder, CollectorFinder::Tree(..))
+            && (self.ahead.is_some() || crate::parallel::threads() > 1)
+    }
+
+    /// Where the descents journaled for a tree handed on start, or the end
+    /// of the input.
+    fn journaled_from(&self, end: usize) -> usize {
+        self.journal.as_ref().map_or(end, |(from, _)| *from)
+    }
+
+    /// Searches side by side up to `through`, ahead of the blocks that take
+    /// the matches, when the collector searches side by side at all.
+    fn search_through(
+        &mut self,
+        combined: &[u8],
+        from: usize,
+        through: usize,
+        options: EncodeOptions,
+    ) -> Result<()> {
+        if !self.searches_ahead(options) {
+            return Ok(());
+        }
+        let journaled_from = self.journaled_from(combined.len());
+        let OptimalCollector {
+            finder,
+            noise,
+            ahead,
+            ..
+        } = self;
+        let CollectorFinder::Tree(tree, _) = finder else {
+            unreachable!("only a tree searches side by side");
+        };
+        let ahead = ahead.get_or_insert_with(|| Ahead::new(noise));
+        let from = ahead.queue.back().map_or(from, |last| last.positions.end);
+        let found = search_stretches(
+            tree,
+            &mut ahead.noise,
+            combined,
+            from,
+            through,
+            journaled_from,
+            options,
+        )?;
+        ahead.queue.extend(found);
+        Ok(())
+    }
+
+    /// Queues stretches [`Self::collect_beside_search`] searched.
+    fn extend_ahead(&mut self, searched: Vec<SearchAhead>) {
+        if let Some(ahead) = self.ahead.as_mut() {
+            ahead.queue.extend(searched);
+        }
+    }
+
+    /// [`Self::collect`] for each of `blocks`, already searched ahead, on
+    /// this thread, while the others search the stretches through
+    /// `search.end` as [`Self::search_through`] does. No position of the
+    /// blocks is one the search reaches. Returns `None`, with nothing done,
+    /// where a block reaches the descents journaled at the run's end, which
+    /// go in on this thread in order, after every search.
+    fn collect_beside_search(
+        &mut self,
+        combined: &[u8],
+        blocks: &[std::ops::Range<usize>],
+        search: std::ops::Range<usize>,
+        options: EncodeOptions,
+    ) -> Option<CollectedBeside> {
+        let journaled_from = self.journaled_from(combined.len());
+        if !self.searches_ahead(options) || blocks.iter().any(|block| block.end > journaled_from) {
+            return None;
+        }
+        let OptimalCollector {
+            finder,
+            noise,
+            journal,
+            ahead,
+            ..
+        } = self;
+        let CollectorFinder::Tree(tree, stretches) = finder else {
+            return None;
+        };
+        let ahead = ahead.get_or_insert_with(|| Ahead::new(noise));
+        let Ahead {
+            queue,
+            noise: search_noise,
+        } = ahead;
+        let allowance = tree.allowance();
+        let from = queue.back().map_or(search.start, |last| last.positions.end);
+        Some(crate::parallel::join(
+            || {
+                let mut collected = Vec::with_capacity(blocks.len());
+                for block in blocks {
+                    let mut matches = BlockMatches::with_room(
+                        block.end - block.start,
+                        match_finder::TREE_MAX_RUNS,
+                        &allowance,
+                    )?;
+                    collect_ahead(
+                        TreeUse::Searched,
+                        stretches,
+                        journal,
+                        noise,
+                        queue,
+                        combined,
+                        block.clone(),
+                        options,
+                        &mut matches,
+                    )?;
+                    matches.starts.push_admitted(matches.runs.len() as u32);
+                    collected.push(matches);
+                }
+                Ok(collected)
+            },
+            || {
+                search_stretches(
+                    tree,
+                    search_noise,
+                    combined,
+                    from,
+                    search.end,
+                    journaled_from,
+                    options,
+                )
+            },
+        ))
+    }
+}
+
+/// What [`OptimalCollector::collect_beside_search`] collected, and the
+/// stretches it searched.
+type CollectedBeside = (Result<Vec<BlockMatches>>, Result<Vec<SearchAhead>>);
+
+/// The searches made side by side ahead of a collector's blocks, oldest
+/// first, and the noise scan that chooses the positions they search. The
+/// scan is the collector's own to begin with, and goes on beside it: its
+/// verdicts are a property of the bytes, so the two agree.
+struct Ahead {
+    queue: std::collections::VecDeque<SearchAhead>,
+    noise: NoiseScan,
+}
+
+impl Ahead {
+    fn new(noise: &NoiseScan) -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+            noise: noise.clone(),
+        }
+    }
+}
+
+/// Matches searched side by side over a stretch of positions, ahead of the
+/// blocks that take them.
+struct SearchAhead {
+    positions: std::ops::Range<usize>,
+    /// Whether each position is searched at all, as the collector decides.
+    wanted: Buffer<bool>,
+    found: match_finder::SideBySide,
+}
+
+/// The tree a collector takes its blocks' matches from: its own, or one
+/// other threads are searching ahead in at the same time, from which it
+/// takes only the stretches already searched.
+enum TreeUse<'t> {
+    Exclusive(&'t mut Rar50TreeMatchFinder),
+    Searched,
+}
+
+/// [`OptimalCollector::collect`]'s tree search over `block`, with the descents
+/// made ahead of it, a stretch at a time, split by hash between the threads
+/// free to search ([`Rar50TreeMatchFinder::matches_side_by_side`]), so the
+/// tree and the matches are the same for any split. The journaled descents at
+/// a run's end go in last, on this thread.
+#[allow(clippy::too_many_arguments)]
+fn collect_ahead(
+    mut tree: TreeUse<'_>,
+    stretches: &mut Option<match_finder::WindowIndex>,
+    journal: &mut Option<(usize, match_finder::TreeJournal)>,
+    noise: &mut NoiseScan,
+    queue: &mut std::collections::VecDeque<SearchAhead>,
+    combined: &[u8],
+    block: std::ops::Range<usize>,
+    options: EncodeOptions,
+    matches: &mut BlockMatches,
+) -> Result<()> {
+    let journaled_from = journal.as_ref().map_or(combined.len(), |(from, _)| *from);
+    let cut = options.tree_cut();
+    let nice = options.nice();
+    let mut committed_through = block.start;
+    for pos in block.clone() {
+        matches.starts.push_admitted(matches.runs.len() as u32);
+        let stretch = stretches
+            .as_mut()
+            .map_or(match_finder::NO_POSITION, |stretches| {
+                stretches.insert(combined, pos)
+            });
+        let avail = combined.len() - pos;
+        let ahead = if pos < journaled_from {
+            while queue
+                .front()
+                .is_some_and(|ahead| ahead.positions.end <= pos)
+            {
+                queue.pop_front();
+            }
+            if queue.is_empty() {
+                let TreeUse::Exclusive(tree) = &mut tree else {
+                    unreachable!("a block collected beside the search was searched before");
+                };
+                queue.push_back(search_ahead(
+                    tree,
+                    noise,
+                    combined,
+                    pos,
+                    journaled_from,
+                    options,
+                )?);
+            }
+            queue.front_mut()
+        } else {
+            None
+        };
+        let wanted = match &ahead {
+            Some(ahead) => ahead.wanted[pos - ahead.positions.start],
+            None => avail >= 4 && !noise.skips(combined, pos),
+        };
+        if !wanted {
+            continue;
+        }
+        let searching = pos >= committed_through && options.max_match_candidates != 0;
+        let max_distance = pos.min(options.max_match_distance);
+        let len_limit = avail.min(nice);
+        let before = matches.runs.len();
+        match ahead {
+            Some(ahead) => {
+                let runs = ahead.found.take(combined, pos);
+                if searching {
+                    matches.runs.extend_from_slice(runs)?;
+                }
+            }
+            None => {
+                let TreeUse::Exclusive(tree) = &mut tree else {
+                    unreachable!("no block collected beside the search is journaled");
+                };
+                descend(
+                    tree,
+                    journal,
+                    combined,
+                    pos,
+                    len_limit,
+                    if searching { max_distance } else { 0 },
+                    cut,
+                    &mut matches.runs,
+                )?
+            }
+        }
+        if !searching {
+            continue;
+        }
+        measure_past_nice(
+            combined,
+            pos,
+            len_limit,
+            avail.min(MAX_ENCODER_MATCH_LENGTH),
+            block.end,
+            max_distance,
+            stretches.as_ref(),
+            stretch,
+            &mut matches.runs,
+            before,
+        )?;
+        if let Some(&run) = matches.runs[before..].last() {
+            let reach = (run.0 as usize)
+                .min(block.end - pos)
+                .min(MAX_ENCODER_MATCH_LENGTH);
+            if reach >= nice {
+                committed_through = pos + reach;
+                matches
+                    .commits
+                    .push(match_finder::CommittedMatch::at(pos, reach, run))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [`Rar50TreeMatchFinder::matches`], journaled from where `journal` starts.

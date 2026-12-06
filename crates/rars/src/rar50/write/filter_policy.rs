@@ -298,7 +298,8 @@ pub(super) fn tuned_encode_options(
     let mut options = options
         .with_nice_match_length(effort.nice)
         .with_parse_passes(effort.passes)
-        .with_tree_impatience(effort.impatience);
+        .with_tree_impatience(effort.impatience)
+        .with_side_by_side_runs(effort.runs_side_by_side);
     options.max_match_candidates = effort.candidates;
     if effort.long_chains {
         // The shortest path keeps the lookahead its filter screens took.
@@ -332,6 +333,9 @@ struct RarLikeEffort {
     /// [`EncodeOptions::long_chains`]. `passes` and `impatience` then go
     /// unused.
     long_chains: bool,
+    /// Search a member coded in runs side by side; see
+    /// [`EncodeOptions::side_by_side_runs`].
+    runs_side_by_side: bool,
 }
 
 /// The parse and search of the rar-like levels 3 to 5, which take them in
@@ -358,23 +362,29 @@ struct RarLikeEffort {
 /// `-m4` and `-m5` keep the shortest-path parse, which prices once, or twice
 /// at `-m5`, with flat prices on the first pass, and searches a tree that
 /// gives up early on positions whose matches stay short: 12 candidates for
-/// `-m4`, 12 with a nice length of 128 and two passes for `-m5`. `-m3` judges
+/// `-m4`, 12 with a nice length of 128 and two passes for `-m5`. A member
+/// `-m5` codes in runs, one longer than 4 MiB, is searched side by side by
+/// all threads in one job rather than in a job a run where there are three
+/// threads or more, which writes the same archive without seeding a tree
+/// for each job (see [`EncodeOptions::for_runs`]). `-m3` judges
 /// filters by byte statistics, as levels 1 and 2 do, and `-m4` and `-m5` by
 /// sample encodes, since they search past that depth (see
 /// [`estimated_search`]); the measurement includes that.
 fn rar_like_effort(level: u8, tuning: CompressionTuning) -> Option<RarLikeEffort> {
-    let (candidates, nice, passes, impatience, long_chains) = match (tuning, level) {
-        (CompressionTuning::Rars, _) | (_, 0..=2) => return None,
-        (_, 3) => (8, 128, 1, 2, true),
-        (_, 4) => (12, 64, 1, 1, false),
-        (_, _) => (12, 128, 2, 1, false),
-    };
+    let (candidates, nice, passes, impatience, long_chains, runs_side_by_side) =
+        match (tuning, level) {
+            (CompressionTuning::Rars, _) | (_, 0..=2) => return None,
+            (_, 3) => (8, 128, 1, 2, true, false),
+            (_, 4) => (12, 64, 1, 1, false, false),
+            (_, _) => (12, 128, 2, 1, false, true),
+        };
     Some(RarLikeEffort {
         candidates,
         nice,
         passes,
         impatience,
         long_chains,
+        runs_side_by_side,
     })
 }
 
@@ -1040,6 +1050,9 @@ fn piece_filters(
     progress: Option<&mut dyn FnMut(EncodeProgress) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<FilterSpec>> {
+    // A piece's encodes run beside the other pieces' searches, so they would
+    // only hold the stretches a side by side search holds, and wait on them.
+    let options = options.with_side_by_side(false);
     let past_offsets = file_offset
         .checked_add(data.len())
         .is_none_or(|end| end > FILTER_REACH);
