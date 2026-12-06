@@ -64,8 +64,10 @@ In order, on top of the upstream base. The issues are ArcForge's.
 | a53a36dd | rar50: Code a solid chain's binaries by level 3's shortest path | stokaro/arcforge#403 | not offered |
 | 491abfcc | key_cache: Report, stop and share RAR 5 key derivations | stokaro/arcforge#566 | not offered |
 | 6507b524 | rar50: Search a level 5 member in runs side by side in one job | stokaro/arcforge#403 | not offered |
+| d55be24a | rar50: Decode RAR5-compat files with RAR 5's tables | stokaro/arcforge#583 | not offered; upstream has the same bug |
 
-Two more commits follow them: the CI workflow for this branch and this file.
+Two more commits follow 6507b524: the CI workflow for this branch and this
+file. d55be24a comes after them, until the next sync moves it before them.
 
 The sync onto `b709d091` dropped "rar50: Write quick-open data under header
 encryption" (stokaro/arcforge#402), which upstream merged as
@@ -235,6 +237,24 @@ either build.
 The archives are identical to c7674ee3's at m5 on 1, 2, 3, 4, 5, 6 and 12
 threads, and at m4 and solid m5 on 2 and 6 threads, on all five corpora,
 and UnRAR 7.23 tests each of them (Linux x86_64, 6 CPUs).
+
+"Decode RAR5-compat files with RAR 5's tables" reads files whose RAR 7
+header carries the RAR5-compat flag (`0x100000` in the compression
+information). RAR 7.23 writes such headers when it appends to a solid
+archive of RAR 5 coded files with a dictionary over 4 GiB: it gives the
+files already there the new dictionary, which only a RAR 7 header can
+declare, and keeps their packed data. UnRAR decodes them as RAR 5
+(`FCI_RAR5_COMPAT` in `arcread.cpp`), whose tables have 64 distance codes
+rather than RAR 7's 80. rars decoded them as RAR 7 and failed on them and
+on the solid files after them. The decoders now take
+`CompressionInfo::coding_version`, which is checked once a member. Decoding
+the RAR 5 and RAR 7 corpora (128 MiB each at m1, m3, m5 and solid m3 and
+m5, and 74 MiB of RAR 7 at m1) took the same time as with 74f75a1e: the
+median per-round ratios over 11 rounds taken in turn were 0.984 to 1.014
+in wall time and 0.982 to 1.005 in CPU time, on Linux aarch64 (Docker on
+an 18-CPU Apple silicon machine, load 4.8 to 5.5). On Linux x86_64 under
+cachegrind, testing 16 MiB archives of RAR 5 at m1 and m3 and of RAR 7 at
+m3 retired 124 to 210 more instructions of 275 to 601 million.
 
 ## CI
 
