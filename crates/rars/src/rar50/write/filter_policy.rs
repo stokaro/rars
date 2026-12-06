@@ -316,6 +316,7 @@ pub(super) fn tuned_encode_options(
     let mut options = options
         .with_nice_match_length(effort.nice)
         .with_parse_passes(effort.passes)
+        .with_seeded_pricing(effort.seeded)
         .with_tree_impatience(effort.impatience)
         .with_side_by_side_runs(effort.runs_side_by_side);
     options.max_match_candidates = effort.candidates;
@@ -345,6 +346,8 @@ struct RarLikeEffort {
     candidates: usize,
     nice: usize,
     passes: usize,
+    /// See [`EncodeOptions::seeded_pricing`].
+    seeded: bool,
     /// See [`EncodeOptions::tree_impatience`].
     impatience: u8,
     /// Parse lazily over long chains rather than by shortest path; see
@@ -377,10 +380,14 @@ struct RarLikeEffort {
 /// not read as text, which the lazy parse codes slower in its runs than the
 /// shortest path does whole or in runs (see `members_by_shortest_path`).
 ///
-/// `-m4` and `-m5` keep the shortest-path parse, which prices once, or twice
-/// at `-m5`, with flat prices on the first pass, and searches a tree that
-/// gives up early on positions whose matches stay short: 12 candidates for
-/// `-m4`, 12 with a nice length of 128 and two passes for `-m5`. A member
+/// `-m4` and `-m5` keep the shortest-path parse, which prices once, and
+/// searches a tree that gives up early on positions whose matches stay
+/// short: 12 candidates for `-m4`, 14 with a nice length of 128 for `-m5`.
+/// `-m4` prices at flat prices, and `-m5` at the tables of a quick parse of
+/// the block's own matches ([`EncodeOptions::seeded_pricing`]). Against
+/// two passes at 12 candidates, the first at flat prices, that packed the
+/// #403 bench's word text 3% smaller, its other corpora 0.01 to 0.5%
+/// smaller, in 12 to 30% less time on one thread. A member
 /// `-m5` codes in runs, one longer than 4 MiB, is searched side by side by
 /// all threads in one job rather than in a job a run where there are three
 /// threads or more, which writes the same archive without seeding a tree
@@ -389,17 +396,18 @@ struct RarLikeEffort {
 /// sample encodes, since they search past that depth (see
 /// [`estimated_search`]); the measurement includes that.
 fn rar_like_effort(level: u8, tuning: CompressionTuning) -> Option<RarLikeEffort> {
-    let (candidates, nice, passes, impatience, long_chains, runs_side_by_side) =
+    let (candidates, nice, passes, seeded, impatience, long_chains, runs_side_by_side) =
         match (tuning, level) {
             (CompressionTuning::Rars, _) | (_, 0..=2) => return None,
-            (_, 3) => (8, 128, 1, 2, true, false),
-            (_, 4) => (12, 64, 1, 1, false, false),
-            (_, _) => (12, 128, 2, 1, false, true),
+            (_, 3) => (8, 128, 1, false, 2, true, false),
+            (_, 4) => (12, 64, 1, false, 1, false, false),
+            (_, _) => (14, 128, 1, true, 1, false, true),
         };
     Some(RarLikeEffort {
         candidates,
         nice,
         passes,
+        seeded,
         impatience,
         long_chains,
         runs_side_by_side,
@@ -1950,7 +1958,7 @@ mod tuning_tests {
         for (level, candidates, nice, passes, impatience, megabytes) in [
             (3, 8, 128, 1, 2, 4),
             (4, 12, 64, 1, 1, 4),
-            (5, 12, 128, 2, 1, 8),
+            (5, 14, 128, 1, 1, 8),
         ] {
             let rar_like = options(level, CompressionTuning::RarLike);
             // Level 3 parses lazily over long chains, looking one position
@@ -1964,6 +1972,8 @@ mod tuning_tests {
             assert_eq!(rar_like.max_match_candidates, candidates, "level {level}");
             assert_eq!(rar_like.nice_match_length, nice, "level {level}");
             assert_eq!(rar_like.parse_passes, passes, "level {level}");
+            // Level 5 prices its one pass at a quick parse's tables.
+            assert_eq!(rar_like.seeded_pricing, level == 5, "level {level}");
             assert_eq!(rar_like.tree_impatience, impatience, "level {level}");
             assert_eq!(
                 fitted_dictionary_cap(level, CompressionTuning::RarLike),

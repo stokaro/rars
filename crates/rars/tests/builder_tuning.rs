@@ -262,8 +262,9 @@ fn the_rars_ladder_writes_what_it_wrote_before_the_move_to_upstream() {
 /// dictionaries are under 2 MiB. Its archive of members coded apart is back
 /// to what it wrote: every member it codes is text or x86-like code of few
 /// byte values, from 2 KiB to 4 MiB long, which level 3 parses by shortest
-/// path again. Its solid archive keeps the lazy parse. Levels 4 and 5 still
-/// write what they wrote.
+/// path again. Its solid archive keeps the lazy parse. Level 4 still writes
+/// what it wrote. Level 5's archives are 1.9% smaller since it took fourteen
+/// candidates and one pass priced against a quick parse's tables.
 #[test]
 fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
     let expected: Expected = &[
@@ -285,8 +286,8 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             5,
             false,
-            140003,
-            "375caee98babedcd6bba8d0247e949f2f273fccd2e110c4ab2e254d70d074a3a",
+            137346,
+            "89cb14f8432cf05d3889a83503ac630dd0edb0b63d6b61d877db5e8f753be782",
         ),
         (
             ArchiveVersion::Rar50,
@@ -306,8 +307,8 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
             ArchiveVersion::Rar50,
             5,
             true,
-            139930,
-            "3a9c71da95fcf94888b62fc4100ab541b6598b2bd55f8fc076338f4e765ea644",
+            137273,
+            "321de7cb23c95887f334afb227e25ba3713de0833e200a328527276d5d06dd25",
         ),
     ];
     check_ladder(CompressionTuning::RarLike, expected);
