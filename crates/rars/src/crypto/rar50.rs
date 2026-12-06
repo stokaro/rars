@@ -5,6 +5,8 @@ pub enum Error {
     BadPassword,
     UnalignedInput,
     FeatureDisabled,
+    /// The caller stopped a key derivation.
+    Cancelled,
 }
 
 impl std::fmt::Display for Error {
@@ -14,6 +16,7 @@ impl std::fmt::Display for Error {
             Self::BadPassword => f.write_str("wrong password or corrupt encrypted data"),
             Self::FeatureDisabled => f.write_str("Cargo feature encryption is disabled"),
             Self::UnalignedInput => f.write_str("RAR 5 AES input is not block aligned"),
+            Self::Cancelled => f.write_str("RAR 5 key derivation cancelled"),
         }
     }
 }

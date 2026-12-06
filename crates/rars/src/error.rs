@@ -957,6 +957,7 @@ impl From<crate::crypto::rar50::Error> for Error {
             },
             Crypto::BadPassword => Self::WrongPasswordOrCorruptData,
             Crypto::UnalignedInput => Self::InvalidHeader("RAR 5 AES input is not block aligned"),
+            Crypto::Cancelled => Self::Cancelled,
         }
     }
 }
