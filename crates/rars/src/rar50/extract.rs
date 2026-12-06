@@ -638,7 +638,7 @@ impl FileHeader {
         decoder
             .decode_member_with_dictionary_and_history(
                 packed,
-                info.algorithm_version,
+                info.coding_version(),
                 output_size,
                 dictionary_size,
                 info.solid,
@@ -735,7 +735,7 @@ impl FileHeader {
                 |chunks| {
                     decoder.decode_member_filtering_aside(
                         packed,
-                        info.algorithm_version,
+                        info.coding_version(),
                         output_size,
                         dictionary_size,
                         info.solid,
@@ -778,7 +778,7 @@ impl FileHeader {
         decoder
             .decode_member_from_reader_with_dictionary_to_sink(
                 packed,
-                info.algorithm_version,
+                info.coding_version(),
                 output_size,
                 dictionary_size,
                 info.solid,
@@ -2704,7 +2704,7 @@ mod tests {
         let raw = ReaderState::new(&Allowance::default())
             .decode_member_with_dictionary(
                 &file.packed_data(&archive).unwrap(),
-                info.algorithm_version,
+                info.coding_version(),
                 data.len(),
                 info.dictionary_size as usize,
                 false,
