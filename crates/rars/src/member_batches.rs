@@ -1233,7 +1233,10 @@ mod tests {
         let spares = Spares::default();
         let control = ReadControl::default();
         let mut first_output = None;
-        for member in [b"first".as_slice(), b"second"] {
+        // The second member fits the allocation the first leaves, so the
+        // check does not depend on whether the allocator grows a block in
+        // place.
+        for member in [b"second".as_slice(), b"first"] {
             let mut budget = crate::output_limit::OutputBudget::new(options);
             let decoded = Decoded::decode(
                 (),
