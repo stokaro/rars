@@ -192,7 +192,11 @@ impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
     const HASH_BITS: u32 = match MIN_MATCH {
         3 => 16,
         4 | 6 | 32 => 17,
-        _ => panic!("match finder supports MIN_MATCH of 3, 4, 6 or 32"),
+        // The lazy parse's long chains (see `EncodeOptions::long_chains`):
+        // a key this long is rarer than a four-byte one, so a bucket shared
+        // with unrelated strings costs a walk more of its few candidates.
+        12 => 18,
+        _ => panic!("match finder supports MIN_MATCH of 3, 4, 6, 12 or 32"),
     };
 
     /// Builds a finder that remembers the last `window` positions.
@@ -251,6 +255,14 @@ impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
                     (hash ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 });
             (wide ^ (wide >> 32)) as u32
+        } else if MIN_MATCH == 12 {
+            // Two loads and two multiplies, the top bits of the second
+            // depending on all twelve bytes.
+            let low = u64::from_le_bytes(input[pos..pos + 8].try_into().expect("eight bytes"));
+            let high = u32::from_le_bytes(input[pos + 8..pos + 12].try_into().expect("four bytes"));
+            let wide = (low.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(high))
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            return (wide >> (64 - self.hash_bits)) as usize;
         } else if MIN_MATCH == 6 {
             // Six bytes do not fit the 32-bit mix, so they get a 64-bit one,
             // whose top bits depend on every byte. One eight-byte load where

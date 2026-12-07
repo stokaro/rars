@@ -188,6 +188,19 @@ impl Rar50Settings {
         self
     }
 
+    /// Whether the lazy parse also walks chains keyed on twelve bytes.
+    pub const fn long_chains(&self) -> bool {
+        self.encode.long_chains
+    }
+
+    /// Let the lazy parse walk chains keyed on twelve bytes beside the
+    /// four-byte ones and choose by what each choice costs in its block.
+    /// Greedy matching and the shortest path ignore it. No level uses it.
+    pub const fn with_long_chains(mut self, enabled: bool) -> Self {
+        self.encode = self.encode.with_long_chains(enabled);
+        self
+    }
+
     /// The encoder's options for a dictionary of `dictionary_size` bytes.
     pub(super) fn encode_options(&self, dictionary_size: u64) -> Result<EncodeOptions> {
         let distance = usize::try_from(dictionary_size).map_err(|_| {

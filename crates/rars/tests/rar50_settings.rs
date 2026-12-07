@@ -195,8 +195,27 @@ fn every_setting_can_be_set() {
                 .with_shortest_path(target.shortest_path())
                 .with_nice_match_length(target.nice_match_length())
                 .with_parse_passes(target.parse_passes())
-                .with_tree_impatience(target.tree_impatience());
+                .with_tree_impatience(target.tree_impatience())
+                .with_long_chains(target.long_chains());
             assert_eq!(rebuilt, target, "from level {level}");
         }
+    }
+}
+
+/// A lazy parse over long chains: what no level does, read back.
+#[test]
+fn a_lazy_parse_over_long_chains_reads_back() {
+    let lazy = Rar50Settings::for_level(2)
+        .unwrap()
+        .with_method(3)
+        .with_max_dictionary_size(4 << 20)
+        .with_lazy_lookahead(1)
+        .with_nice_match_length(128);
+    let long = lazy.with_long_chains(true);
+    assert!(long.long_chains() && !lazy.long_chains());
+    for solid in [false, true] {
+        let bytes = with_settings(ArchiveVersion::Rar50, solid, long);
+        assert!(bytes != with_settings(ArchiveVersion::Rar50, solid, lazy));
+        read_back(bytes);
     }
 }

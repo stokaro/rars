@@ -1,0 +1,405 @@
+use super::*;
+
+fn long_options(candidates: usize) -> EncodeOptions {
+    EncodeOptions::new(candidates)
+        .with_lazy_matching(true)
+        .with_lazy_lookahead(1)
+        .with_nice_match_length(128)
+        .with_long_chains(true)
+}
+
+/// The tokens the long-chain parse chooses for `input[start..]`, with
+/// `input[..start]` in the chains as history.
+fn tokens(input: &[u8], start: usize, options: EncodeOptions) -> Vec<EncodeToken> {
+    let allowance = Allowance::default();
+    let mut finder = LazyFinder::with_allowance(input.len(), options, &allowance).unwrap();
+    finder.insert_run(input, 0..start.min(input.len().saturating_sub(3)));
+    let tokens: Buffer<EncodeToken> = long_chain_tokens(
+        input,
+        start..input.len(),
+        &mut finder,
+        options,
+        DISTANCE_TABLE_SIZE_50,
+        None,
+        &allowance,
+    )
+    .unwrap();
+    tokens.to_vec()
+}
+
+/// Replays `tokens` the way a decoder would.
+fn replay(tokens: &[EncodeToken]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for token in tokens {
+        match *token {
+            EncodeToken::Literal(byte) => out.push(byte),
+            EncodeToken::Match { length, distance } => {
+                assert!(
+                    distance >= 1 && distance <= out.len(),
+                    "{distance} past {}",
+                    out.len()
+                );
+                for _ in 0..length {
+                    out.push(out[out.len() - distance]);
+                }
+            }
+            ref other => panic!("unexpected token {other:?}"),
+        }
+    }
+    out
+}
+
+/// A deterministic stream of pseudo-random bytes.
+fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        })
+        .collect()
+}
+
+/// Words from a small vocabulary in a pseudo-random order, the shape of the
+/// #403 text bench.
+fn words(len: usize, seed: u64) -> Vec<u8> {
+    const VOCABULARY: [&str; 24] = [
+        "archive", "member", "header", "volume", "window", "filter", "table", "solid", "length",
+        "offset", "repair", "stream", "and", "the", "of", "a", "is", "in", "for", "to", "block",
+        "token", "match", "distance",
+    ];
+    let picks = noise(len, seed);
+    let mut out = Vec::with_capacity(len + 16);
+    let mut index = 0;
+    while out.len() < len {
+        out.extend_from_slice(VOCABULARY[picks[index] as usize % VOCABULARY.len()].as_bytes());
+        out.push(if picks[index].is_multiple_of(11) {
+            b'\n'
+        } else {
+            b' '
+        });
+        index += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+fn round_trip(input: &[u8], options: EncodeOptions) -> usize {
+    let packed = encode_lz_member_with_options(input, 0, options).unwrap();
+    let unpacked = Unpack50Decoder::new()
+        .decode_member_with_dictionary(
+            &packed,
+            0,
+            input.len(),
+            input.len().next_power_of_two().max(256 << 10),
+            false,
+            DecodeMode::Lz,
+        )
+        .unwrap();
+    assert!(
+        unpacked == input,
+        "round trip of {} bytes differs",
+        input.len()
+    );
+    packed.len()
+}
+
+#[test]
+fn log2_16_rounds_down_to_the_sixteenth() {
+    assert_eq!(log2_16(1), 0);
+    assert_eq!(log2_16(2), 16);
+    assert_eq!(log2_16(3), 25);
+    assert_eq!(log2_16(4), 32);
+    assert_eq!(log2_16(1 << 20), 320);
+    assert_eq!(log2_16(u32::MAX), 31 * 16 + 15);
+    let mut previous = 0;
+    for value in 1..70_000 {
+        let price = log2_16(value);
+        assert!(price >= previous, "log2_16({value}) fell");
+        let exact = (f64::from(value).log2() * 16.0).floor() as Price;
+        assert!(
+            (exact - price).abs() <= 1,
+            "log2_16({value}) = {price}, {exact}"
+        );
+        previous = price;
+    }
+}
+
+#[test]
+fn twelve_byte_chains_hold_only_strings_that_long() {
+    let mut input = noise(4096, 7);
+    let phrase = b"0123456789abcdef";
+    input[100..116].copy_from_slice(phrase);
+    input[2000..2016].copy_from_slice(phrase);
+    // The same first eleven bytes, then a different twelfth.
+    input[3000..3016].copy_from_slice(phrase);
+    input[3011] = b'X';
+    let mut chains = LongChains::with_allowance(input.len(), &Allowance::default()).unwrap();
+    for pos in 0..input.len() {
+        chains.insert(&input, pos);
+    }
+    assert_eq!(chains.first(&input, 2000), 2000);
+    assert_eq!(chains.previous(2000), 100);
+    let mut candidate = chains.first(&input, 3000);
+    assert_eq!(candidate, 3000);
+    candidate = chains.previous(candidate);
+    while candidate != match_finder::NO_POSITION {
+        assert_ne!(input[candidate..candidate + 12], input[3000..3012]);
+        assert!(candidate != 100 && candidate != 2000);
+        candidate = chains.previous(candidate);
+    }
+    // The last eleven positions have no twelve bytes to key on.
+    let end = input.len();
+    let mut tail = LongChains::with_allowance(end, &Allowance::default()).unwrap();
+    tail.insert(&input, end - 12);
+    tail.insert(&input, end - 11);
+    assert_eq!(tail.first(&input, end - 12), end - 12);
+    assert_eq!(tail.previous(end - 12), match_finder::NO_POSITION);
+}
+
+#[test]
+fn the_finder_counts_the_long_chains_only_when_asked() {
+    let window = 1 << 20;
+    let short = LazyFinder::bytes_for_window(window, EncodeOptions::new(8));
+    let long = LazyFinder::bytes_for_window(window, long_options(8));
+    assert_eq!(short, Rar50MatchFinder::bytes_for_window(window));
+    assert_eq!(long, short + LongChains::bytes_for_window(window));
+    let allowance = Allowance::default();
+    let finder = LazyFinder::with_allowance(window, EncodeOptions::new(8), &allowance).unwrap();
+    assert!(finder.long.is_none());
+    let finder = LazyFinder::with_allowance(window, long_options(8), &allowance).unwrap();
+    assert!(finder.long.is_some());
+}
+
+#[test]
+fn match_prices_follow_the_format() {
+    let prices = Prices::new(b"some text to price");
+    let fresh = EncoderMatchState::default();
+    // A new match must be two bytes longer than its distance's bonus.
+    assert!(prices
+        .of_match(&fresh, 2, 1, DISTANCE_TABLE_SIZE_50)
+        .is_some());
+    assert!(prices
+        .of_match(&fresh, 2, 0x101, DISTANCE_TABLE_SIZE_50)
+        .is_none());
+    assert!(prices
+        .of_match(&fresh, 3, 0x101, DISTANCE_TABLE_SIZE_50)
+        .is_some());
+    assert!(prices
+        .of_match(&fresh, 4, 0x40001, DISTANCE_TABLE_SIZE_50)
+        .is_none());
+    assert!(prices
+        .of_match(&fresh, 5, 0x40001, DISTANCE_TABLE_SIZE_50)
+        .is_some());
+    assert!(prices
+        .of_match(&fresh, 1, 1, DISTANCE_TABLE_SIZE_50)
+        .is_none());
+    // A distance past the table has no code.
+    assert!(prices
+        .of_match(&fresh, 64, 1 << 30, DISTANCE_TABLE_SIZE_50)
+        .is_some());
+    assert!(prices.of_match(&fresh, 64, 1 << 30, 40).is_none());
+    // A repeated distance needs no distance code, and the last length
+    // again is one symbol.
+    let state = EncoderMatchState {
+        reps: [5000, 0, 0, 0],
+        last_length: 9,
+    };
+    let repeat = prices
+        .of_match(&state, 6, 5000, DISTANCE_TABLE_SIZE_50)
+        .unwrap();
+    let new = prices
+        .of_match(&fresh, 6, 5000, DISTANCE_TABLE_SIZE_50)
+        .unwrap();
+    assert!(repeat < new);
+    assert_eq!(
+        prices.of_match(&state, 9, 5000, DISTANCE_TABLE_SIZE_50),
+        Some(prices.main_price[257])
+    );
+}
+
+#[test]
+fn the_long_chains_reach_a_match_the_short_ones_bury() {
+    // A long phrase, then many strings that share its first eight bytes and
+    // nothing more, then the phrase again. Its four-byte chain holds every
+    // one of those strings ahead of the first copy.
+    let phrase: Vec<u8> = b"pub fn decode_member_with_dictionary(&mut self) -> Result<()>".to_vec();
+    let mut input = noise(256, 3);
+    input.extend_from_slice(&phrase);
+    let filler = noise(64 * 400, 9);
+    for (index, chunk) in filler.chunks(64).enumerate() {
+        input.extend_from_slice(&phrase[..8]);
+        input.extend_from_slice(&chunk[..40]);
+        input.extend_from_slice(format!("{index:08}").as_bytes());
+    }
+    let far = input.len() - 256;
+    input.extend_from_slice(&phrase);
+    input.extend_from_slice(b"\n}\n");
+
+    let start = input.len() - phrase.len() - 3;
+    let long = tokens(&input, start, long_options(8));
+    assert_eq!(replay_with_history(&input[..start], &long), input[start..]);
+    assert!(
+        long.iter().any(|token| matches!(
+            *token,
+            EncodeToken::Match { length, distance } if length >= phrase.len() && distance == far
+        )),
+        "{long:?}"
+    );
+    // The four-byte chains alone see only the most recent strings, which
+    // share eight bytes.
+    let short = tokens(&input, start, long_options(8).with_long_chains(false));
+    assert!(!short.iter().any(
+        |token| matches!(*token, EncodeToken::Match { length, .. } if length >= phrase.len())
+    ));
+}
+
+fn replay_with_history(history: &[u8], tokens: &[EncodeToken]) -> Vec<u8> {
+    let mut all = history.to_vec();
+    let mut out = Vec::new();
+    for token in tokens {
+        match *token {
+            EncodeToken::Literal(byte) => {
+                all.push(byte);
+                out.push(byte);
+            }
+            EncodeToken::Match { length, distance } => {
+                for _ in 0..length {
+                    let byte = all[all.len() - distance];
+                    all.push(byte);
+                    out.push(byte);
+                }
+            }
+            ref other => panic!("unexpected token {other:?}"),
+        }
+    }
+    out
+}
+
+#[test]
+fn the_parse_replays_to_its_input() {
+    let mut mixed = words(150_000, 1);
+    mixed.extend(noise(40_000, 2));
+    mixed.extend(std::iter::repeat_n(0u8, 20_000));
+    mixed.extend(words(60_000, 1));
+    let mut calls = noise(50_000, 4);
+    for pos in (0..calls.len() - 5).step_by(7) {
+        calls[pos] = 0xE8;
+        calls[pos + 3] = 0;
+        calls[pos + 4] = 0;
+    }
+    for input in [
+        words(100_000, 5),
+        noise(70_000, 6),
+        calls,
+        mixed,
+        Vec::new(),
+        vec![7],
+    ] {
+        let parsed = tokens(&input, 0, long_options(8));
+        assert_eq!(replay(&parsed), input);
+    }
+}
+
+#[test]
+fn members_round_trip_through_the_decoder() {
+    let text = words(300_000, 11);
+    let window = long_options(8).with_max_match_distance(64 * 1024);
+    let small = round_trip(&text, window);
+    let wide = round_trip(&text, long_options(8));
+    // A wider window finds more.
+    assert!(wide < small, "{wide} >= {small}");
+    assert!(wide < text.len() / 3, "{wide}");
+    round_trip(&noise(200_000, 12), long_options(8));
+    round_trip(&vec![b'a'; 300_000], long_options(8));
+    let mut source = Vec::new();
+    for line in 0..6000 {
+        source.extend_from_slice(
+            format!(
+                "    let value_{} = table[{}].offset + {};\n",
+                line % 97,
+                line % 13,
+                line
+            )
+            .as_bytes(),
+        );
+    }
+    round_trip(&source, long_options(8));
+}
+
+#[test]
+fn the_long_chains_pack_word_text_smaller() {
+    let text = words(400_000, 21);
+    let without = round_trip(&text, long_options(8).with_long_chains(false));
+    let with = round_trip(&text, long_options(8));
+    assert!(with < without, "{with} >= {without}");
+}
+
+#[test]
+fn a_member_parses_the_same_whole_or_from_history() {
+    // What a run of a member sees: the same bytes, its start in the chains
+    // as history rather than parsed.
+    let text = words(200_000, 31);
+    let start = 120_000;
+    let whole = {
+        let allowance = Allowance::default();
+        let options = long_options(8);
+        let mut finder = LazyFinder::with_allowance(text.len(), options, &allowance).unwrap();
+        let _: Buffer<EncodeToken> = long_chain_tokens(
+            &text,
+            0..start,
+            &mut finder,
+            options,
+            DISTANCE_TABLE_SIZE_50,
+            None,
+            &allowance,
+        )
+        .unwrap();
+        let rest: Buffer<EncodeToken> = long_chain_tokens(
+            &text,
+            start..text.len(),
+            &mut finder,
+            options,
+            DISTANCE_TABLE_SIZE_50,
+            None,
+            &allowance,
+        )
+        .unwrap();
+        rest.to_vec()
+    };
+    assert_eq!(tokens(&text, start, long_options(8)), whole);
+}
+
+#[test]
+fn near_uniform_blocks_walk_no_long_chains() {
+    assert!(Prices::new(&noise(64 * 1024, 41)).literal_average >= NEAR_UNIFORM_LITERAL);
+    assert!(Prices::new(&words(64 * 1024, 42)).literal_average < NEAR_UNIFORM_LITERAL);
+}
+
+#[test]
+fn the_parse_reports_progress_and_stops_when_cancelled() {
+    let text = words(3 << 20, 51);
+    let options = long_options(8);
+    let allowance = Allowance::default();
+    let mut finder = LazyFinder::with_allowance(text.len(), options, &allowance).unwrap();
+    let mut reports = Vec::new();
+    let mut report = |done: usize| {
+        reports.push(done);
+        done < (1 << 20)
+    };
+    let result: Result<Buffer<EncodeToken>> = long_chain_tokens(
+        &text,
+        0..text.len(),
+        &mut finder,
+        options,
+        DISTANCE_TABLE_SIZE_50,
+        Some(&mut report),
+        &allowance,
+    );
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(
+        reports.len() >= 2 && *reports.last().unwrap() >= 1 << 20,
+        "{reports:?}"
+    );
+}
