@@ -195,6 +195,7 @@ fn every_setting_can_be_set() {
                 .with_shortest_path(target.shortest_path())
                 .with_nice_match_length(target.nice_match_length())
                 .with_parse_passes(target.parse_passes())
+                .with_seeded_pricing(target.seeded_pricing())
                 .with_tree_impatience(target.tree_impatience())
                 .with_long_chains(target.long_chains())
                 .with_whole_member_shortest_path(target.whole_member_shortest_path())
@@ -240,5 +241,24 @@ fn searching_side_by_side_writes_the_same_archive() {
     ] {
         assert!(settings.side_by_side() || settings.side_by_side_runs());
         assert!(with_settings(ArchiveVersion::Rar50, false, settings) == plain);
+    }
+}
+
+/// One pricing pass against a quick parse, with an impatient search of
+/// fourteen candidates: what no level does, read back.
+#[test]
+fn seeded_pricing_reads_back() {
+    let flat = Rar50Settings::for_level(5)
+        .unwrap()
+        .with_match_candidates(14)
+        .with_nice_match_length(128)
+        .with_parse_passes(1)
+        .with_tree_impatience(1);
+    let seeded = flat.with_seeded_pricing(true);
+    assert!(seeded.seeded_pricing() && !flat.seeded_pricing());
+    for solid in [false, true] {
+        let bytes = with_settings(ArchiveVersion::Rar50, solid, seeded);
+        assert!(bytes != with_settings(ArchiveVersion::Rar50, solid, flat));
+        read_back(bytes);
     }
 }

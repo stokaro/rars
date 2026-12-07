@@ -680,11 +680,25 @@ pub(crate) const TREE_MAX_RUNS: usize = 8;
 pub(crate) struct Cut {
     pub(crate) nodes: usize,
     impatience: u8,
+    /// What an impatient descent counts a node as that leaves it without
+    /// any match: [`IMPATIENT_NODE`], or a third of `nodes` where that is
+    /// more.
+    unmatched: usize,
 }
 
 impl Cut {
     pub(crate) const fn new(nodes: usize, impatience: u8) -> Self {
-        Self { nodes, impatience }
+        let third = nodes.div_ceil(3);
+        let unmatched = if third > IMPATIENT_NODE {
+            third
+        } else {
+            IMPATIENT_NODE
+        };
+        Self {
+            nodes,
+            impatience,
+            unmatched,
+        }
     }
 }
 
@@ -696,6 +710,15 @@ impl From<usize> for Cut {
 
 /// At impatience 1 and up, a node that does not lengthen the longest match
 /// while it is shorter than this counts as [`IMPATIENT_NODE`] nodes.
+///
+/// Before the descent has any match, such a node counts as a third of the
+/// budget where that is more, so a descent gives up after three nodes that
+/// leave it without one, however long its budget. A longer budget then
+/// reaches further along the matches a descent has found rather than among
+/// positions that share nothing with it. On poorly compressible data most
+/// descents find nothing, and on the #403 bench a fourth such node at a
+/// budget of 14 cost ArcForge's level 5 18% more time on 16 MiB of dense
+/// x86 code for 0.2% fewer bytes.
 const IMPATIENT_SHORT: usize = 6;
 const IMPATIENT_NODE: usize = 4;
 
@@ -1617,7 +1640,12 @@ impl TreeMatchFinder {
                 // It ends as a spent budget ends it, so a seeded tree still
                 // holds what the parse built.
                 if longest < IMPATIENT_SHORT {
-                    budget = budget.saturating_sub(IMPATIENT_NODE - 1);
+                    let counts = if longest < Self::MIN_MATCH {
+                        cut.unmatched
+                    } else {
+                        IMPATIENT_NODE
+                    };
+                    budget = budget.saturating_sub(counts - 1);
                 }
                 if cut.impatience > 1 && len < Self::MIN_MATCH {
                     budget = 0;
@@ -2887,6 +2915,53 @@ mod tests {
             tree_matches_at_every_position(&input, Cut::new(5, 1))[24],
             [(8, 24)]
         );
+    }
+
+    /// "abcdefgh" at 0 and at the end, and between them `count` runs of four
+    /// bytes that each hash as "abcd" does, and the distance between the two.
+    /// The collisions sort below "abcd" and each below the one before, so
+    /// each lies on the side of the next that the end's descent takes: it
+    /// meets them all, the last first, before the match.
+    fn collisions_before_a_match(count: usize) -> (Vec<u8>, u32) {
+        let finder = TreeMatchFinder::new(1024);
+        let bucket = finder.hash(b"abcd", 0);
+        let mut input = b"abcdefgh01234567".to_vec();
+        let mut collisions = (0u32..)
+            .map(u32::to_le_bytes)
+            .filter(|bytes| bytes[0] < b'a' && finder.hash(bytes, 0) == bucket)
+            .take(count)
+            .collect::<Vec<_>>();
+        collisions.sort_unstable_by(|a, b| b.cmp(a));
+        for collision in collisions {
+            input.extend_from_slice(&collision);
+            input.extend_from_slice(b"----");
+        }
+        let distance = input.len() as u32;
+        input.extend_from_slice(b"abcdefghmnop");
+        (input, distance)
+    }
+
+    #[test]
+    fn a_descent_without_a_match_gives_up_after_three_nodes_at_any_budget() {
+        for nodes in [12, 14, 16, 24] {
+            let (three, distance) = collisions_before_a_match(3);
+            let at = distance as usize;
+            assert_eq!(
+                tree_matches_at_every_position(&three, nodes)[at],
+                [(8, distance)],
+                "{nodes}"
+            );
+            assert!(
+                tree_matches_at_every_position(&three, Cut::new(nodes, 1))[at].is_empty(),
+                "{nodes}"
+            );
+            let (two, distance) = collisions_before_a_match(2);
+            assert_eq!(
+                tree_matches_at_every_position(&two, Cut::new(nodes, 1))[distance as usize],
+                [(8, distance)],
+                "{nodes}"
+            );
+        }
     }
 
     #[test]
