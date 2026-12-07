@@ -175,6 +175,18 @@ impl Rar50Settings {
         self
     }
 
+    /// Whether the first pricing pass starts from a quick parse's tables.
+    pub const fn seeded_pricing(&self) -> bool {
+        self.encode.seeded_pricing
+    }
+
+    /// Price the shortest path's first pass against the tables of a quick
+    /// parse of the block's own matches rather than a flat guess.
+    pub const fn with_seeded_pricing(mut self, enabled: bool) -> Self {
+        self.encode = self.encode.with_seeded_pricing(enabled);
+        self
+    }
+
     /// How soon a tree search gives up where matches stay short.
     pub const fn tree_impatience(&self) -> u8 {
         self.encode.tree_impatience
@@ -283,9 +295,10 @@ impl Rar50Settings {
         Self::for_level(5)
             .expect("level 5 has settings")
             .with_max_dictionary_size(8 << 20)
-            .with_match_candidates(12)
+            .with_match_candidates(14)
             .with_nice_match_length(128)
-            .with_parse_passes(2)
+            .with_parse_passes(1)
+            .with_seeded_pricing(true)
             .with_tree_impatience(1)
             .with_side_by_side_runs(true)
     }
