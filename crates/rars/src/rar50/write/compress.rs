@@ -2260,6 +2260,59 @@ fn single_pass_tree_chunk(
     .then_some(plan.block_size)
 }
 
+/// Whether a member's runs wait for the next wave rather than open in this
+/// one, which has `room` for fewer than the member's `member_jobs` jobs:
+/// where opening them here would leave the last wave of the group, which
+/// has `group_jobs` left, the member's among them, to one job alone in its
+/// `capacity`, and that job, the group's last, of `last_job` bytes, is at
+/// least half of a whole `job`.
+///
+/// Waves are coded one after another, and a wave lasts as long as its
+/// longest job. A job alone in a wave has the other threads only to price
+/// its blocks on, and a parse that prices each block once leaves them
+/// mostly idle ([`member_runs_wait`]): the job takes about as long as it
+/// would on one thread. Opening the member here splits it, and its last job
+/// ends the group alone. Waiting, the room goes unused in this wave, beside
+/// other jobs, and the member's jobs go together, sharing its window and
+/// seed trees. Waiting costs no wave: opened here, the group's jobs after
+/// this wave fill whole waves and one job more, and the room, which waiting
+/// adds to them, is less than a wave.
+///
+/// On two threads ArcForge's level 4 codes the #403 tree's 16 MiB of x86
+/// code in one job and its 32 MiB of text in two. Opened at once, the first wave took
+/// the code and the text's first job, 1.9 to 2.1 s, and the second job alone
+/// took 1.6 to 1.7 s more. Waiting, the code took 1.0 s alone and both of
+/// the text's jobs 2.3 to 2.5 s, 3.6 to 3.9 s for the archive where it took
+/// 4.0 to 4.1 s.
+///
+/// Waiting moves the room's jobs into the group's last wave, which they
+/// then fill, so it pays only where the job it spares from being alone
+/// takes about as long as a whole one. A short last job ends the group
+/// soon even alone. On five threads ArcForge's levels 3 and 4 split the
+/// #403 bench's binaries so that their last job held 276 KiB of a whole
+/// 4 MiB, and waiting for it took 2 to 4% more time for the archive.
+fn waits_for_next_wave(
+    member_jobs: u64,
+    room: u64,
+    group_jobs: u64,
+    capacity: u64,
+    last_job: u64,
+    job: u64,
+) -> bool {
+    member_jobs > room
+        && group_jobs.saturating_sub(room) % capacity == 1
+        && last_job.saturating_mul(2) >= job
+}
+
+/// Whether members coded in runs by `plan` wait for the next wave rather
+/// than leave a job alone in the last ([`waits_for_next_wave`]): where its
+/// optimal parse prices each block once, and its jobs do not search side by
+/// side, which spread over the threads themselves.
+fn member_runs_wait(plan: &CompressPlan) -> bool {
+    let options = plan.encode_options;
+    options.optimal_parse && options.parse_passes == 1 && !options.side_by_side
+}
+
 /// The last block of a run can cross its nominal boundary, and a short
 /// independent tail can be absorbed by the preceding run.
 fn job_size_bound(plan: &CompressPlan, joined: usize, unread: u64) -> u64 {
@@ -2837,6 +2890,38 @@ fn compress_independent_members(
             let mut tails = 0usize;
             while jobs.len() + tails < batch_capacity && misses < streams.len() {
                 let member = cursor;
+                if !jobs.is_empty()
+                    && member_runs_wait(plan)
+                    && streams[member].has_more()
+                    && jobs.iter().all(|job: &BlockJob| job.blocks[0].0 != member)
+                {
+                    // Counted at whole jobs of `runs_per_job` runs.
+                    let job = (member_run_size(plan) as u64)
+                        .saturating_mul(runs_per_job as u64)
+                        .max(1);
+                    let jobs_of = |stream: &MemberStream| stream.unread().div_ceil(job);
+                    let group: u64 = streams
+                        .iter()
+                        .filter(|stream| stream.has_more())
+                        .map(jobs_of)
+                        .sum();
+                    // The group's last job ends the last member with any
+                    // left, in the order the cursor takes them.
+                    let last_job = (1..=streams.len())
+                        .map(|back| &streams[(member + streams.len() - back) % streams.len()])
+                        .find(|stream| stream.has_more())
+                        .map_or(0, |stream| stream.unread().saturating_sub(1) % job + 1);
+                    if waits_for_next_wave(
+                        jobs_of(&streams[member]),
+                        (batch_capacity - jobs.len() - tails) as u64,
+                        group,
+                        batch_capacity as u64,
+                        last_job,
+                        job,
+                    ) {
+                        break;
+                    }
+                }
                 let stream = &mut streams[member];
                 if !stream.has_more() {
                     cursor = (cursor + 1) % streams.len();
@@ -5884,6 +5969,61 @@ mod tests {
         }
         drop(together);
         assert_eq!(std::fs::read_dir(&*scratch).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_member_waits_where_opening_it_would_leave_its_last_job_alone() {
+        // Jobs of 4 MiB, the group's last of them whole.
+        let job = 4 << 20;
+        let waits = |member_jobs, room, group_jobs, capacity| {
+            waits_for_next_wave(member_jobs, room, group_jobs, capacity, job, job)
+        };
+        // Two threads, one job in the wave: a member of two jobs, the
+        // group's last, would leave its second alone, and waits.
+        assert!(waits(2, 1, 2, 2));
+        // With a job of another member after it, the last wave is full.
+        assert!(!waits(2, 1, 3, 2));
+        assert!(waits(3, 1, 4, 2));
+        // Jobs that fit the room open here.
+        assert!(!waits(1, 1, 1, 2));
+        assert!(!waits(2, 2, 2, 4));
+        // Three and four threads, as the #403 tree at ArcForge's level 4:
+        // the last wave holds two jobs, not one.
+        assert!(!waits(3, 1, 3, 3));
+        assert!(!waits(4, 2, 4, 4));
+        // One job left over whole waves.
+        assert!(waits(2, 1, 2, 3));
+        assert!(waits(5, 3, 8, 4));
+        // One thread has no room to leave.
+        assert!(!waits(2, 0, 2, 1));
+        // Five threads, as the #403 binaries at ArcForge's levels 3 and 4:
+        // a short last job ends the group soon alone, and the member opens
+        // here.
+        assert!(!waits_for_next_wave(4, 2, 8, 5, 276 << 10, job));
+        assert!(waits_for_next_wave(4, 2, 8, 5, job / 2, job));
+        assert!(!waits_for_next_wave(4, 2, 8, 5, job / 2 - 1, job));
+
+        let plan = |options: EncodeOptions| CompressPlan {
+            algorithm_version: 0,
+            encode_options: options,
+            dictionary_size: 128 * 1024,
+            block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+            solid: false,
+            method: 1,
+            filter_policy: FilterPolicy::Auto,
+            candidates: vec![options],
+            blake2sp: true,
+        };
+        let optimal = EncodeOptions::new(12).with_optimal_parse(true);
+        assert!(member_runs_wait(&plan(optimal.with_parse_passes(1))));
+        // Pricing twice keeps a lone job's other threads busy.
+        assert!(!member_runs_wait(&plan(optimal.with_parse_passes(2))));
+        // A job searched side by side spreads over the threads itself.
+        assert!(!member_runs_wait(&plan(
+            optimal.with_parse_passes(1).with_side_by_side(true)
+        )));
+        // The lazy parse keeps its packing.
+        assert!(!member_runs_wait(&plan(EncodeOptions::new(12))));
     }
 
     #[test]
