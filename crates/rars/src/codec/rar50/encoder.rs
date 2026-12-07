@@ -700,10 +700,10 @@ impl EncodeOptions {
     ///
     /// A member too large to code whole is cut into runs. Jobs of one run
     /// each, side by side, seed a tree from the dictionary before each run,
-    /// which at level 5 costs up to a fifth of the member's CPU time. A job
-    /// that searches side by side spreads its search and pricing over the
-    /// threads itself, so fewer jobs seed fewer trees. The archive is the
-    /// same either way.
+    /// which at levels 4 and 5 costs up to a third of the member's CPU time
+    /// on many threads. A job that searches side by side spreads its search
+    /// and pricing over the threads itself, so fewer jobs seed fewer trees.
+    /// The archive is the same either way.
     pub(crate) fn for_runs(self) -> Self {
         if self.side_by_side_runs && self.optimal_parse {
             self.with_side_by_side(true).with_side_by_side_runs(false)
