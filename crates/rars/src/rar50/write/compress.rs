@@ -2288,7 +2288,7 @@ fn single_pass_tree_chunk(
 /// Waiting moves the room's jobs into the group's last wave, which they
 /// then fill, so it pays only where the job it spares from being alone
 /// takes about as long as a whole one. A short last job ends the group
-/// soon even alone. On five threads levels 3 and 4 split the #403 bench's
+/// soon even alone. On five threads level 3 split the #403 bench's
 /// binaries so that their last job held 276 KiB of a whole 4 MiB, and
 /// waiting for it took 2 to 4% more time for the archive.
 fn waits_for_next_wave(
@@ -5987,8 +5987,7 @@ mod tests {
         // Jobs that fit the room open here.
         assert!(!waits(1, 1, 1, 2));
         assert!(!waits(2, 2, 2, 4));
-        // Three and four threads, as the #403 tree at level 4: the last
-        // wave holds two jobs, not one.
+        // Three and four threads: the last wave holds two jobs, not one.
         assert!(!waits(3, 1, 3, 3));
         assert!(!waits(4, 2, 4, 4));
         // One job left over whole waves.
@@ -5996,8 +5995,8 @@ mod tests {
         assert!(waits(5, 3, 8, 4));
         // One thread has no room to leave.
         assert!(!waits(2, 0, 2, 1));
-        // Five threads, as the #403 binaries at levels 3 and 4: a short
-        // last job ends the group soon alone, and the member opens here.
+        // Five threads, as the #403 binaries at level 3: a short last job
+        // ends the group soon alone, and the member opens here.
         assert!(!waits_for_next_wave(4, 2, 8, 5, 276 << 10, job));
         assert!(waits_for_next_wave(4, 2, 8, 5, job / 2, job));
         assert!(!waits_for_next_wave(4, 2, 8, 5, job / 2 - 1, job));
@@ -7444,6 +7443,20 @@ mod tests {
         assert_eq!(admitted, admission);
     }
 
+    /// Level 4 searches a member it codes in runs side by side as level 5
+    /// does.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn level_four_searches_a_member_in_runs_side_by_side_alike_on_any_thread_count() {
+        searches_a_member_in_runs_side_by_side_alike_on_any_thread_count(
+            4,
+            "level-four-side-by-side",
+        );
+    }
+
     /// Level 5 searches a member it codes in runs side by side, in one job,
     /// where it has the threads, and codes it as the same member searched one
     /// descent at a time in a job a run does, at any thread count. The member
@@ -7455,10 +7468,21 @@ mod tests {
     ))]
     #[test]
     fn level_five_searches_a_member_in_runs_side_by_side_alike_on_any_thread_count() {
+        searches_a_member_in_runs_side_by_side_alike_on_any_thread_count(
+            5,
+            "level-five-side-by-side",
+        );
+    }
+
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    fn searches_a_member_in_runs_side_by_side_alike_on_any_thread_count(level: u8, case: &str) {
         const KIB: usize = 1024;
         let dictionary = 256 * KIB;
         let options = super::super::filter_policy::tuned_encode_options(
-            Some(5),
+            Some(level),
             crate::CompressionTuning::RarLike,
             dictionary as u64,
         )
@@ -7511,7 +7535,7 @@ mod tests {
             EntrySource::from_bytes(small.clone()),
             EntrySource::from_bytes(large.clone()),
         ];
-        let scratch = crate::scratch::case("level-five-side-by-side");
+        let scratch = crate::scratch::case(case);
         let code = |plan: &CompressPlan, threads: usize| -> Vec<Vec<u8>> {
             crate::parallel::private_pool(threads).install(|| {
                 super::super::plan::with_filter_search_bytes(256 * KIB, || {
