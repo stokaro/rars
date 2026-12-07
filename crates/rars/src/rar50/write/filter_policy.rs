@@ -1782,3 +1782,43 @@ mod store_decision_tests {
         ));
     }
 }
+
+/// Three heuristics read the ladder's values even when a caller hands the
+/// writer explicit settings: the filter search judges by byte statistics up
+/// to level 3's candidates ([`estimated_search`]), a run's filter search
+/// measures with at most level 4's effort ([`run_search_options`]), and
+/// whether a member of 1 MiB or more is stored is probed with level 2's
+/// lazy parse (`probe_packed_len` in `compress.rs`). Settings that differ
+/// from every level, as ArcForge's do, still depend on those values, so a
+/// sync that changes one changes what such settings write. These tests fail
+/// first: decide whether settings keep the old value before updating them.
+#[cfg(test)]
+mod settings_heuristics_tests {
+    use super::{encode_options_for_level, match_candidates_for_level, parse_effort_for_level};
+    use crate::codec::rar50::EncodeOptions;
+
+    #[test]
+    fn statistics_judge_filters_up_to_eight_candidates() {
+        assert_eq!(match_candidates_for_level(3).unwrap(), 8);
+    }
+
+    #[test]
+    fn a_run_filter_search_measures_with_at_most_level_four_effort() {
+        assert_eq!(parse_effort_for_level(4), (64, 2));
+        assert_eq!(match_candidates_for_level(4).unwrap(), 32);
+    }
+
+    #[test]
+    fn the_store_probe_parses_as_level_two_did() {
+        for size in [1 << 20, 4 << 20] {
+            let probe = encode_options_for_level(Some(2), size).unwrap();
+            let expected = EncodeOptions::new(8)
+                .with_max_match_distance(size as usize)
+                .with_lazy_matching(true)
+                .with_lazy_lookahead(2)
+                .with_nice_match_length(512)
+                .with_parse_passes(3);
+            assert_eq!(probe, expected, "{size}");
+        }
+    }
+}
