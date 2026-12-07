@@ -25,6 +25,7 @@ mod layout;
 mod mixed_stored_tests;
 mod plan;
 mod settings;
+pub use crate::codec::rar50::Rar50Screening;
 pub use settings::Rar50Settings;
 #[cfg(test)]
 mod volume_body_tests;

@@ -910,11 +910,16 @@ fn choose_owned_filter(
 }
 
 /// Whether the search at these settings judges filters by byte statistics
-/// rather than sample encodes (see [`OwnedSearch::estimates`]): levels 1 to 3.
-/// There the sample encodes cost about as much as packing the member, and on
-/// the bench classes the statistics pick filters that pack as small.
+/// rather than sample encodes (see [`OwnedSearch::estimates`]): levels 1 to 3,
+/// or as far as [`EncodeOptions::screening`] says. There the sample encodes
+/// cost about as much as packing the member, and on the bench classes the
+/// statistics pick filters that pack as small.
 fn estimated_search(options: EncodeOptions) -> bool {
-    options.max_match_candidates <= match_candidates_for_level(3).expect("level 3 is a level")
+    let up_to = match options.screening {
+        Some(screening) => screening.statistics_up_to_candidates,
+        None => match_candidates_for_level(3).expect("level 3 is a level"),
+    };
+    options.max_match_candidates <= up_to
 }
 
 /// The filters for one run of a member too large to search whole, ranged over
@@ -980,7 +985,7 @@ fn piece_filters(
 }
 
 /// The parse a run's filter search measures with: the member's own, but no
-/// more than level 4's.
+/// more than level 4's, or than [`EncodeOptions::screening`] allows.
 ///
 /// The search only ranks filters. Its encodes are thrown away, and the run is
 /// coded again later against its history.
@@ -988,13 +993,22 @@ fn run_search_options(options: EncodeOptions) -> EncodeOptions {
     if !options.optimal_parse {
         return options;
     }
-    let (nice, passes) = parse_effort_for_level(4);
+    let (nice, passes, candidates) = match options.screening {
+        Some(screening) => (
+            screening.run_search_nice_match_length,
+            screening.run_search_parse_passes,
+            screening.run_search_match_candidates,
+        ),
+        None => {
+            let (nice, passes) = parse_effort_for_level(4);
+            let candidates = match_candidates_for_level(4).expect("level 4 is a level");
+            (nice, passes, candidates)
+        }
+    };
     let mut search = options
         .with_nice_match_length(options.nice_match_length.min(nice))
         .with_parse_passes(options.parse_passes.min(passes));
-    search.max_match_candidates = options
-        .max_match_candidates
-        .min(match_candidates_for_level(4).expect("level 4 is a level"));
+    search.max_match_candidates = options.max_match_candidates.min(candidates);
     search
 }
 
@@ -1780,5 +1794,131 @@ mod store_decision_tests {
             false,
             &auto
         ));
+    }
+}
+
+/// What the writer measures with when settings name a [`Rar50Screening`]
+/// (`crate::Rar50Settings::with_screening`).
+#[cfg(test)]
+mod screening_tests {
+    use super::{
+        encode_options_for_level, estimated_search, match_candidates_for_level,
+        parse_effort_for_level, run_search_options,
+    };
+    use crate::codec::rar50::{EncodeOptions, Rar50Screening};
+    use crate::rar50::write::compress::probe_options;
+    use crate::rar50::write::plan::CompressPlan;
+    use crate::rar50::write::FilterPolicy;
+
+    /// The values the levels hold today, named explicitly.
+    fn ladder() -> Rar50Screening {
+        let probe = encode_options_for_level(Some(2), 1 << 20).unwrap();
+        assert!(probe.lazy_matching && !probe.optimal_parse && !probe.greedy);
+        let (run_nice, run_passes) = parse_effort_for_level(4);
+        Rar50Screening {
+            statistics_up_to_candidates: match_candidates_for_level(3).unwrap(),
+            run_search_nice_match_length: run_nice,
+            run_search_parse_passes: run_passes,
+            run_search_match_candidates: match_candidates_for_level(4).unwrap(),
+            probe_match_candidates: probe.max_match_candidates,
+            probe_lazy_lookahead: probe.lazy_lookahead,
+            probe_nice_match_length: probe.nice_match_length,
+            probe_parse_passes: probe.parse_passes,
+        }
+    }
+
+    fn plan(encode_options: EncodeOptions) -> CompressPlan {
+        CompressPlan {
+            algorithm_version: 0,
+            encode_options,
+            dictionary_size: 4 << 20,
+            block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+            solid: false,
+            method: 3,
+            filter_policy: FilterPolicy::Auto,
+            candidates: vec![encode_options],
+            blake2sp: false,
+        }
+    }
+
+    fn parses() -> impl Iterator<Item = EncodeOptions> {
+        (1..=64).flat_map(|candidates| {
+            [false, true].map(|optimal| {
+                EncodeOptions::new(candidates)
+                    .with_optimal_parse(optimal)
+                    .with_lazy_matching(!optimal)
+                    .with_nice_match_length(256)
+                    .with_parse_passes(3)
+                    .with_max_match_distance(4 << 20)
+            })
+        })
+    }
+
+    #[test]
+    fn the_levels_values_named_explicitly_measure_as_the_levels_do() {
+        let ladder = ladder();
+        for options in parses() {
+            let named = options.with_screening(Some(ladder));
+            assert_eq!(
+                estimated_search(named),
+                estimated_search(options),
+                "{options:?}"
+            );
+            assert_eq!(
+                run_search_options(named),
+                run_search_options(options).with_screening(Some(ladder)),
+                "{options:?}"
+            );
+            for len in [64 << 10, 1 << 20, 4 << 20] {
+                assert_eq!(
+                    probe_options(&plan(named), len).unwrap(),
+                    probe_options(&plan(options), len).unwrap(),
+                    "{len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn named_values_replace_the_levels() {
+        let screening = Rar50Screening {
+            statistics_up_to_candidates: 2,
+            run_search_nice_match_length: 40,
+            run_search_parse_passes: 1,
+            run_search_match_candidates: 6,
+            probe_match_candidates: 3,
+            probe_lazy_lookahead: 1,
+            probe_nice_match_length: 100,
+            probe_parse_passes: 2,
+        };
+        let options = EncodeOptions::new(4)
+            .with_optimal_parse(true)
+            .with_nice_match_length(256)
+            .with_parse_passes(3)
+            .with_max_match_distance(4 << 20);
+        assert!(estimated_search(options));
+        let named = options.with_screening(Some(screening));
+        assert!(!estimated_search(named));
+        let mut deeper = named;
+        deeper.max_match_candidates = 12;
+        let run = run_search_options(deeper);
+        assert_eq!(
+            (
+                run.nice_match_length,
+                run.parse_passes,
+                run.max_match_candidates
+            ),
+            (40, 1, 6)
+        );
+        let probe = probe_options(&plan(named), 1 << 20).unwrap();
+        assert_eq!(
+            probe,
+            EncodeOptions::new(3)
+                .with_lazy_matching(true)
+                .with_lazy_lookahead(1)
+                .with_nice_match_length(100)
+                .with_parse_passes(2)
+                .with_max_match_distance(1 << 20)
+        );
     }
 }
