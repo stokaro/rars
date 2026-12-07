@@ -109,6 +109,10 @@ pub(super) enum ExecutionPlan {
         /// What each job is admitted for: see [`block_admission`].
         admission: u64,
         run_filters: bool,
+        /// What each job of a solid chain's members `by_shortest_path` is
+        /// admitted for, coded with [`CompressPlan::by_shortest_path`], when
+        /// the chain has such members and the budget holds their jobs.
+        shortest_admission: Option<u64>,
     },
     IndependentMembers(Vec<MemberPlan>),
 }
@@ -152,34 +156,59 @@ impl ExecutionPlan {
         let whole_members = !settings.solid
             && (settings.filter_policy != FilterPolicy::None || settings.candidates.len() > 1);
         if !whole_members {
+            let members = sizes.len();
             // A solid job's window can span members; an independent one cannot.
             let largest = if settings.solid {
                 sizes.fold(0u64, u64::saturating_add)
             } else {
                 sizes.max().unwrap_or(0)
             };
-            let workspace = streaming_workspace(settings, true, largest);
             // A solid chain cannot search a member whole: its members code
             // against each other. It searches each run on its own instead, as
             // a member too large to search whole does, when that fits.
             let piece = largest.min(search_piece(settings.encode_options));
-            let run_filters = settings.solid
-                && settings.filter_policy == FilterPolicy::Auto
-                && whole_member_routing_workspace(piece, settings) <= limit;
-            let search = run_search_workspace(piece, settings);
-            return Ok(Self::Blocks {
-                workspace: if run_filters {
-                    workspace.max(search)
+            let routes =
+                |settings: &CompressPlan| whole_member_routing_workspace(piece, settings) <= limit;
+            let run_filters =
+                settings.solid && settings.filter_policy == FilterPolicy::Auto && routes(settings);
+            let required = |settings: &CompressPlan| {
+                let workspace = streaming_workspace(settings, true, largest);
+                let search = if run_filters {
+                    run_search_workspace(piece, settings)
                 } else {
-                    workspace
-                },
-                admission: block_admission(
-                    workspace,
+                    0
+                };
+                (workspace.max(search), workspace)
+            };
+            let admission = |settings: &CompressPlan| {
+                block_admission(
+                    required(settings).1,
                     settings.encode_options,
                     largest,
                     run_filters,
-                ),
+                )
+            };
+            let own = required(settings).0;
+            // A solid chain codes the members `by_shortest_path` names in jobs
+            // of their own by the shortest path, where the budget holds those
+            // jobs beside the others and their runs choose filters as the
+            // others' do, and lazily with the rest where not.
+            let shortest = settings
+                .solid
+                .then(|| settings.by_shortest_path())
+                .flatten()
+                .filter(|_| (0..members).any(by_shortest_path))
+                .filter(|shortest| !run_filters || routes(shortest))
+                .map(|shortest| {
+                    let workspace = required(&shortest).0.max(own);
+                    (shortest, workspace)
+                })
+                .filter(|&(_, workspace)| workspace <= resources.memory_limit());
+            return Ok(Self::Blocks {
+                workspace: shortest.as_ref().map_or(own, |&(_, workspace)| workspace),
+                admission: admission(settings),
                 run_filters,
+                shortest_admission: shortest.as_ref().map(|(shortest, _)| admission(shortest)),
             });
         }
         let shortest = settings.by_shortest_path();
