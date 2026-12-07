@@ -1,6 +1,6 @@
 //! A RAR 5 compression level the caller sets knob by knob.
 
-use crate::codec::rar50::{EncodeOptions, ShortestPath};
+use crate::codec::rar50::{EncodeOptions, Rar50Screening, ShortestPath};
 use crate::error::{Error, Result};
 
 /// What the RAR 5 and RAR 7 writer does to compress, in place of a level of
@@ -262,6 +262,21 @@ impl Rar50Settings {
     /// thread count. No level uses it.
     pub const fn with_side_by_side_runs(mut self, enabled: bool) -> Self {
         self.encode = self.encode.with_side_by_side_runs(enabled);
+        self
+    }
+
+    /// What the writer measures with where it does not code with these
+    /// settings' parse, or `None` to measure as rars's levels do.
+    pub const fn screening(&self) -> Option<Rar50Screening> {
+        self.encode.screening
+    }
+
+    /// Measure the filter search and the store probe with `screening`
+    /// instead of the values rars's levels hold, so that these settings
+    /// write the same whatever the levels become. `None` follows the
+    /// levels.
+    pub const fn with_screening(mut self, screening: Option<Rar50Screening>) -> Self {
+        self.encode = self.encode.with_screening(screening);
         self
     }
 
