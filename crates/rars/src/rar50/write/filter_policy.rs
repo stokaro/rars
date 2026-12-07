@@ -388,19 +388,21 @@ struct RarLikeEffort {
 /// two passes at 12 candidates, the first at flat prices, that packed the
 /// #403 bench's word text 3% smaller, its other corpora 0.01 to 0.5%
 /// smaller, in 12 to 30% less time on one thread. A member
-/// `-m5` codes in runs, one longer than 4 MiB, is searched side by side by
-/// all threads in one job rather than in a job a run where there are three
-/// threads or more, which writes the same archive without seeding a tree
-/// for each job (see [`EncodeOptions::for_runs`]). `-m3` judges
-/// filters by byte statistics, as levels 1 and 2 do, and `-m4` and `-m5` by
-/// sample encodes, since they search past that depth (see
-/// [`estimated_search`]); the measurement includes that.
+/// `-m4` or `-m5` codes in runs, one longer than 4 MiB, is searched side by
+/// side by all threads in one job rather than in a job a run where there
+/// are three threads or more, which writes the same archive without seeding
+/// a tree for each job (see [`EncodeOptions::for_runs`]). On 16 threads
+/// `-m4`'s jobs a run seeded ten trees for the #403 bench's tree, and
+/// searching side by side takes 0.69 of their CPU time and 0.76 of their
+/// wall time. `-m3` judges filters by byte statistics, as levels 1 and 2
+/// do, and `-m4` and `-m5` by sample encodes, since they search past that
+/// depth (see [`estimated_search`]); the measurement includes that.
 fn rar_like_effort(level: u8, tuning: CompressionTuning) -> Option<RarLikeEffort> {
     let (candidates, nice, passes, seeded, impatience, long_chains, runs_side_by_side) =
         match (tuning, level) {
             (CompressionTuning::Rars, _) | (_, 0..=2) => return None,
             (_, 3) => (8, 128, 1, false, 2, true, false),
-            (_, 4) => (12, 64, 1, false, 1, false, false),
+            (_, 4) => (12, 64, 1, false, 1, false, true),
             (_, _) => (14, 128, 1, true, 1, false, true),
         };
     Some(RarLikeEffort {
