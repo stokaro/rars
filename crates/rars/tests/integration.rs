@@ -76,6 +76,7 @@ mod rar50_ledger_auto_threads;
 mod rar50_memory_ceiling;
 mod rar50_recovery_read_back;
 mod rar50_seekable_stored;
+mod rar50_settings;
 mod rar50_shared_block_windows;
 mod rar50_short_matches;
 mod rar50_solid_filters;
