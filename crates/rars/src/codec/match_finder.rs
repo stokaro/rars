@@ -1344,20 +1344,27 @@ impl TreeMatchFinder {
                 )?)),
             });
         }
-        let (shift, mask) = (self.shift, self.mask);
-        let slots = overwritten.map(|pos| pos.wrapping_add(shift) & mask);
+        // Copied run by run, a loop the compiler turns into a block copy.
+        // Slot by slot, each slot masked, the copy took 4% of the wall time of
+        // a member searched side by side on six threads, all of it while the
+        // other threads waited.
+        let runs = self.slot_runs(&overwritten);
         match (&mut self.son, &mut self.aside) {
             (Links::Wide(son), Some(Links::Wide(aside))) => {
-                for (at, slot) in slots.enumerate() {
-                    for side in 0..2 {
-                        *aside[2 * at + side].get_mut() = *son[2 * slot + side].get_mut();
+                for SlotRun { at, slot, len } in runs {
+                    let kept = &mut aside[2 * at..2 * (at + len)];
+                    let live = &mut son[2 * slot..2 * (slot + len)];
+                    for (kept, live) in kept.iter_mut().zip(live) {
+                        *kept.get_mut() = *live.get_mut();
                     }
                 }
             }
             (Links::Narrow(son), Some(Links::Narrow(aside))) => {
-                for (at, slot) in slots.enumerate() {
-                    for byte in 0..6 {
-                        *aside.0[6 * at + byte].get_mut() = *son.0[6 * slot + byte].get_mut();
+                for SlotRun { at, slot, len } in runs {
+                    let kept = &mut aside.0[6 * at..6 * (at + len)];
+                    let live = &mut son.0[6 * slot..6 * (slot + len)];
+                    for (kept, live) in kept.iter_mut().zip(live) {
+                        *kept.get_mut() = *live.get_mut();
                     }
                 }
             }
@@ -1370,31 +1377,56 @@ impl TreeMatchFinder {
     /// `kept` says nothing went in over.
     #[cfg(feature = "write")]
     fn put_back(&mut self, overwritten: std::ops::Range<usize>, kept: impl Fn(usize) -> bool) {
-        let (shift, mask) = (self.shift, self.mask);
-        let slots = overwritten
-            .clone()
-            .map(|pos| (pos, pos.wrapping_add(shift) & mask));
+        let runs = self.slot_runs(&overwritten);
         match (&mut self.son, &mut self.aside) {
             (Links::Wide(son), Some(Links::Wide(aside))) => {
-                for (at, (pos, slot)) in slots.enumerate() {
-                    if kept(pos) {
-                        for side in 0..2 {
-                            *son[2 * slot + side].get_mut() = *aside[2 * at + side].get_mut();
+                for SlotRun { at, slot, len } in runs {
+                    for offset in 0..len {
+                        if kept(overwritten.start + at + offset) {
+                            let (at, slot) = (at + offset, slot + offset);
+                            for side in 0..2 {
+                                *son[2 * slot + side].get_mut() = *aside[2 * at + side].get_mut();
+                            }
                         }
                     }
                 }
             }
             (Links::Narrow(son), Some(Links::Narrow(aside))) => {
-                for (at, (pos, slot)) in slots.enumerate() {
-                    if kept(pos) {
-                        for byte in 0..6 {
-                            *son.0[6 * slot + byte].get_mut() = *aside.0[6 * at + byte].get_mut();
+                for SlotRun { at, slot, len } in runs {
+                    for offset in 0..len {
+                        if kept(overwritten.start + at + offset) {
+                            let (at, slot) = (at + offset, slot + offset);
+                            for byte in 0..6 {
+                                *son.0[6 * slot + byte].get_mut() =
+                                    *aside.0[6 * at + byte].get_mut();
+                            }
                         }
                     }
                 }
             }
             _ => debug_assert!(overwritten.is_empty(), "links were set aside"),
         }
+    }
+
+    /// The slots of `overwritten`, in order, as the runs they make. They wrap
+    /// at most once, since a stretch is shorter than the window.
+    #[cfg(feature = "write")]
+    fn slot_runs(&self, overwritten: &std::ops::Range<usize>) -> [SlotRun; 2] {
+        let slot = self.slot(overwritten.start);
+        let len = overwritten.len();
+        let before_wrap = len.min(self.mask + 1 - slot);
+        [
+            SlotRun {
+                at: 0,
+                slot,
+                len: before_wrap,
+            },
+            SlotRun {
+                at: before_wrap,
+                slot: 0,
+                len: len - before_wrap,
+            },
+        ]
     }
 
     /// [`Self::descend`] for [`Self::matches_side_by_side`], with the links of
@@ -1606,6 +1638,15 @@ impl TreeMatchFinder {
             }
         }
     }
+}
+
+/// Slots that follow one another, from `slot`, and where their links sit
+/// among those set aside, `at` positions from the first.
+#[cfg(feature = "write")]
+struct SlotRun {
+    at: usize,
+    slot: usize,
+    len: usize,
 }
 
 /// A tree's child links, by the widest window they can serve.
@@ -3167,7 +3208,16 @@ mod tests {
                 expected.push(out.to_vec());
             }
             let links = tree_in_turn.links();
-            for (threads, shares) in [(1, 1), (2, 2), (2, 4), (8, 3), (8, 8), (4, 300)] {
+            // Stretches that do not divide the window set aside slots that
+            // wrap past its end.
+            for (threads, shares, stretch) in [
+                (1, 1, stretch),
+                (2, 2, stretch),
+                (2, 4, stretch),
+                (8, 3, stretch - 5),
+                (8, 8, stretch),
+                (4, 300, stretch),
+            ] {
                 crate::parallel::private_pool(threads).install(|| {
                     let mut tree = tree(wide);
                     let mut found = expected.iter();
