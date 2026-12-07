@@ -68,8 +68,20 @@ const MIX: u32 = 0x9E37_79B1;
 
 /// The multiplicative mix every finder hashes with.
 fn mix(value: u32, bits: u32) -> usize {
-    (value.wrapping_mul(MIX) >> (32 - bits)) as usize
+    (mix_product(value) >> (32 - bits)) as usize
 }
+
+/// The product whose top bits [`mix`] takes.
+#[inline(always)]
+fn mix_product(value: u32) -> u32 {
+    value.wrapping_mul(MIX)
+}
+
+#[cfg(feature = "write")]
+#[path = "match_rows.rs"]
+mod rows;
+#[cfg(feature = "write")]
+pub(crate) use rows::{MatchRows, ROW_POSITIONS};
 
 /// Which of up to 64 positions a hash share owns, as bits from the first:
 /// those whose four bytes of `bytes`, times [`MIX`], are from `low` to `low +
@@ -306,7 +318,7 @@ impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
 
     /// Records `pos` as a future match candidate. Positions too close to the
     /// end of the input to fit `MIN_MATCH` bytes are ignored.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn insert(&mut self, input: &[u8], pos: usize) {
         if pos + MIN_MATCH <= input.len() {
             let hash = self.hash(input, pos);
