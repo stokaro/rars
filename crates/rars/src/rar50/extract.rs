@@ -2775,6 +2775,7 @@ mod tests {
             features: crate::FeatureSet::store_only(),
             compression_level: None,
             dictionary_size: None,
+            rar50_settings: None,
         })
         .entries(
             [entry(b"filtered.bin", &data)
@@ -2808,6 +2809,7 @@ mod tests {
                 features: crate::FeatureSet::store_only(),
                 compression_level: None,
                 dictionary_size: None,
+                rar50_settings: None,
             })
             .entries(
                 [entry(b"filtered.bin", &data)
