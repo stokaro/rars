@@ -69,6 +69,8 @@ In order, on top of the upstream base. The issues are ArcForge's.
 | 450da0aa | rar50: Price level 5's one pass against a quick parse | stokaro/arcforge#403 | not offered |
 | f340b13e | tests: Parse quick-open records up to the padding, not past trailing zeros | none | not offered; the test is upstream's |
 | c9ab7f1d | rar50: Decode RAR5-compat files with RAR 5's tables | stokaro/arcforge#583 | not offered; upstream has the same bug |
+| 35a3a7bd | rar50: Search a level 4 member in runs side by side in one job | stokaro/arcforge#605 | not offered |
+| e905e33d | codec: Walk level 2's chains as rows of their newest positions | stokaro/arcforge#605 | not offered |
 
 Two more commits follow them: the CI workflow for this branch and this
 file.
@@ -356,6 +358,80 @@ took every trailing zero byte of the decrypted quick-open data for padding,
 and failed when the last header it repeats ends in a zero byte. It now
 stops at fewer than 16 zero bytes after the last record, which is all the
 cipher's padding can be.
+
+"Search a level 4 member in runs side by side in one job" and "Walk level
+2's chains as rows of their newest positions" bring rar-like levels 2 and
+4 on 16 threads under RAR 7.23's CPU time on the #403 bench tree, where
+they took 1.77 and 1.33 times as much (stokaro/arcforge#605). Neither
+changes what a level writes.
+
+Level 4 coded a member longer than 4 MiB in a job a run, and each job but
+the member's first seeded a tree over its dictionary: no seeds on one
+thread, four on six and ten on sixteen. From three threads on it now
+searches such a member side by side in one job, as level 5 does.
+
+Level 2 did the same work on any number of threads but waited longer for
+memory: each of up to sixteen jobs walked hash chains through 4 MiB of
+links of its own. It now reads each bucket's eight newest positions from
+one 32-byte row, with four more bits of each position's hash in its slot,
+and skips a candidate whose bits differ without reading its bytes. A row
+holds the chain's first eight candidates in the chain's order, so the
+parse finds the same matches. Rows take 4 MiB, the chains 4.5 MiB at
+level 2's 1 MiB window, and serve level 2 only.
+
+### Levels 1 to 5 after these commits
+
+The tree against 927def83 on Linux x86_64 in Docker, as medians of runs
+taken in turn: wall seconds / CPU seconds / peak RSS in MiB, with RAR 7.23
+for comparison. The archives are byte for byte 927def83's, and UnRAR 7.23
+tests each of them.
+
+On a Ryzen 7 8840HS with 16 threads, 12 rounds, each run started with
+other work on the host below one CPU:
+
+| Level | 927def83 | This branch | RAR 7.23 | Bytes, rars / RAR |
+| --- | --- | --- | --- | --- |
+| m1 | 0.34 / 2.21 / 128 | 0.34 / 2.18 / 128 | 0.47 / 2.80 / 284 | 40,188,280 / 39,839,936 |
+| m2 | 0.95 / 11.36 / 130 | 0.59 / 6.12 / 124 | 0.90 / 6.35 / 314 | 38,442,434 / 38,339,403 |
+| m3 | 1.03 / 7.23 / 342 | 1.02 / 7.19 / 342 | 1.21 / 8.64 / 314 | 37,024,966 / 37,532,141 |
+| m3 solid | 1.21 / 7.40 / 458 | 1.20 / 7.39 / 454 | 1.38 / 10.64 / 311 | 36,408,979 / 36,930,728 |
+| m4 | 2.29 / 26.81 / 529 | 1.73 / 18.29 / 230 | 2.60 / 20.72 / 590 | 36,883,759 / 36,740,161 |
+| m5 | 1.93 / 21.02 / 276 | 1.92 / 21.02 / 279 | 3.13 / 26.64 / 590 | 36,491,416 / 36,700,468 |
+
+On a Xeon with 6 CPUs, 10 rounds, each run started with other work on the
+host below one and a half CPUs:
+
+| Level | 927def83 | This branch | RAR 7.23 | Bytes, rars / RAR |
+| --- | --- | --- | --- | --- |
+| m1 | 0.66 / 1.99 / 67 | 0.68 / 2.02 / 67 | 1.04 / 2.46 / 268 | 40,188,280 / 39,839,910 |
+| m2 | 2.25 / 8.63 / 60 | 1.40 / 5.01 / 58 | 2.38 / 7.37 / 295 | 38,442,434 / 38,339,403 |
+| m3 | 2.29 / 8.21 / 262 | 2.41 / 8.39 / 260 | 3.34 / 10.18 / 295 | 37,024,966 / 37,532,154 |
+| m3 solid | 2.32 / 7.58 / 292 | 2.37 / 7.62 / 293 | 3.56 / 12.33 / 291 | 36,408,979 / 36,930,700 |
+| m4 | 4.62 / 20.59 / 399 | 4.43 / 18.27 / 209 | 6.71 / 23.73 / 569 | 36,883,759 / 36,740,171 |
+| m5 | 5.15 / 21.66 / 262 | 4.96 / 21.00 / 258 | 8.00 / 29.32 / 569 | 36,491,416 / 36,700,467 |
+
+A byte copy of 927def83's binary ran alongside on both machines. Its
+medians of per-round ratios to 927def83 came out at 0.97 to 1.06 for wall
+time, 0.98 to 1.05 for CPU time and 1.00 to 1.01 for peak RSS, and this
+branch's at levels 1, 3 and 5 and solid level 3 at 0.98 to 1.05, 0.97 to
+1.02 and 0.99 to 1.01. At level 2 this branch's were 0.62, 0.54 and 0.96
+on the Ryzen and 0.63, 0.59 and 0.96 on the Xeon, and at level 4 0.76,
+0.68 and 0.43 on the Ryzen and 0.94, 0.90 and 0.54 on the Xeon. On six
+threads of the Ryzen, level 4 took 1.00, 0.96 and 0.53 (20 rounds).
+
+CPU time as a multiple of RAR 7.23's, 927def83's and then this branch's,
+at each thread count (3 rounds each; level 4 with this branch's first
+commit, which is all of it that level 4 reaches):
+
+| Threads | m2, Ryzen | m4, Ryzen | m2, Xeon | m4, Xeon |
+| --- | --- | --- | --- | --- |
+| 1 | 0.65 to 0.48 | 0.48 to 0.48 | 0.83 to 0.57 | 0.65 to 0.64 |
+| 2 | 0.72 to 0.53 | 0.53 to 0.53 | 0.94 to 0.64 | 0.70 to 0.70 |
+| 4 | 1.07 to 0.63 | 0.67 to 0.68 | 1.12 to 0.69 | 0.82 to 0.82 |
+| 6 | 1.22 to 0.69 | 0.74 to 0.70 | 1.15 to 0.69 | 0.89 to 0.82 |
+| 8 | 1.43 to 0.74 | 0.97 to 0.75 |  |  |
+| 12 | 1.47 to 0.79 | 1.15 to 0.82 |  |  |
+| 16 | 1.79 to 0.96 | 1.28 to 0.88 |  |  |
 
 ## CI
 
