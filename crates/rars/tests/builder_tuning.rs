@@ -1,6 +1,6 @@
 #![cfg(feature = "write")]
 
-use rars::{ArchiveReader, ArchiveVersion, Builder, CompressionTuning};
+use rars::{ArchiveReader, ArchiveVersion, Builder, CompressionTuning, ErrorKind, Rar50Settings};
 
 fn sample() -> Vec<u8> {
     let mut x = 0x1234_5678u32;
@@ -312,4 +312,206 @@ fn the_rar_like_levels_write_what_they_wrote_before_the_move_to_upstream() {
         ),
     ];
     check_ladder(CompressionTuning::RarLike, expected);
+}
+
+fn settings_archive(format: ArchiveVersion, solid: bool, settings: Rar50Settings) -> Vec<u8> {
+    let mut builder = Builder::new(format).rar50_settings(settings).solid(solid);
+    for (name, data) in ladder_members() {
+        builder.add_bytes(name.to_vec(), data, None, None).unwrap();
+    }
+    builder.to_bytes().unwrap()
+}
+
+/// The kept ladder's level 5 set knob by knob, from level 1's settings.
+fn kept_level_5() -> Rar50Settings {
+    Rar50Settings::for_level(1)
+        .unwrap()
+        .with_method(5)
+        .with_max_dictionary_size(16 << 20)
+        .with_filter_search(true)
+        .with_match_candidates(128)
+        .with_greedy(false)
+        .with_lazy_matching(true)
+        .with_lazy_lookahead(2)
+        .with_shortest_path(true)
+        .with_nice_match_length(512)
+        .with_parse_passes(5)
+        .with_seeded_pricing(false)
+        .with_tree_impatience(0)
+        .with_long_chains(false)
+        .with_whole_member_shortest_path(None)
+        .with_side_by_side(false)
+        .with_side_by_side_runs(false)
+}
+
+/// A caller that takes a level's settings and changes nothing writes what
+/// the level writes, and one that sets every knob of a level writes what
+/// the level writes too, so a level kept outside rars stays byte for byte
+/// the same when it moves there.
+#[test]
+fn the_settings_of_a_level_write_what_the_level_writes() {
+    for (format, levels) in [
+        (ArchiveVersion::Rar50, [1, 2, 3, 4, 5].as_slice()),
+        (ArchiveVersion::Rar70, [1, 5].as_slice()),
+    ] {
+        for &level in levels {
+            for solid in [false, true] {
+                let settings = Rar50Settings::for_level(level).unwrap();
+                assert_eq!(
+                    settings_archive(format, solid, settings),
+                    ladder_archive(format, level, solid, CompressionTuning::RarLike),
+                    "{format:?} level {level} solid {solid}"
+                );
+            }
+        }
+    }
+    for solid in [false, true] {
+        assert_eq!(
+            settings_archive(ArchiveVersion::Rar50, solid, kept_level_5()),
+            ladder_archive(ArchiveVersion::Rar50, 5, solid, CompressionTuning::Rars),
+            "kept ladder level 5 solid {solid}"
+        );
+    }
+}
+
+#[test]
+fn settings_replace_the_level_and_tuning() {
+    let settings = Rar50Settings::for_level(3).unwrap();
+    let write = |builder: Builder| {
+        let mut builder = builder.rar50_settings(settings);
+        builder
+            .add_bytes(b"sample.txt".to_vec(), sample(), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap()
+    };
+    let plain = write(Builder::new(ArchiveVersion::Rar50));
+    for level in 1..=5 {
+        for tuning in [CompressionTuning::RarLike, CompressionTuning::Rars] {
+            let other = Builder::new(ArchiveVersion::Rar50)
+                .compression_level(Some(level))
+                .compression_tuning(tuning);
+            assert_eq!(write(other), plain, "level {level} {tuning:?}");
+        }
+    }
+}
+
+#[test]
+fn storing_still_stores_with_settings() {
+    let settings = Rar50Settings::for_level(5).unwrap();
+    let stored = write(ArchiveVersion::Rar50, 0, CompressionTuning::RarLike);
+    for builder in [
+        Builder::new(ArchiveVersion::Rar50).store(true),
+        Builder::new(ArchiveVersion::Rar50).compression_level(Some(0)),
+    ] {
+        let mut builder = builder.rar50_settings(settings);
+        builder
+            .add_bytes(b"sample.txt".to_vec(), sample(), None, None)
+            .unwrap();
+        assert_eq!(builder.to_bytes().unwrap(), stored);
+    }
+}
+
+#[test]
+fn members_record_the_method_the_settings_name() {
+    for method in 1..=5 {
+        let settings = Rar50Settings::for_level(2).unwrap().with_method(method);
+        let mut builder = Builder::new(ArchiveVersion::Rar50).rar50_settings(settings);
+        builder
+            .add_bytes(b"sample.txt".to_vec(), sample(), None, None)
+            .unwrap();
+        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let file = archive.as_rar50().unwrap().files().next().unwrap();
+        assert_eq!(file.decoded_compression_info().unwrap().method, method);
+        assert_eq!(
+            archive.read_member(b"sample.txt", None).unwrap().unwrap(),
+            sample()
+        );
+    }
+}
+
+#[test]
+fn a_changed_setting_changes_what_is_written() {
+    let level = Rar50Settings::for_level(3).unwrap();
+    let changed = level
+        .with_shortest_path(false)
+        .with_long_chains(false)
+        .with_whole_member_shortest_path(None)
+        .with_match_candidates(4);
+    assert_ne!(
+        settings_archive(ArchiveVersion::Rar50, false, changed),
+        settings_archive(ArchiveVersion::Rar50, false, level)
+    );
+    let bytes = settings_archive(ArchiveVersion::Rar50, false, changed);
+    let archive = ArchiveReader::read_owned(bytes).unwrap();
+    for (name, data) in ladder_members() {
+        assert_eq!(archive.read_member(name, None).unwrap().unwrap(), data);
+    }
+}
+
+#[test]
+fn settings_are_refused_where_they_cannot_apply() {
+    for level in [0, 6] {
+        assert!(Rar50Settings::for_level(level).is_err());
+    }
+    let level = Rar50Settings::for_level(3).unwrap();
+    let refused = |format: ArchiveVersion, settings: Rar50Settings| {
+        let mut builder = Builder::new(format).rar50_settings(settings);
+        builder
+            .add_bytes(b"sample.txt".to_vec(), sample(), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap_err().kind()
+    };
+    assert_eq!(
+        refused(ArchiveVersion::Rar29, level),
+        ErrorKind::InvalidArgument
+    );
+    for settings in [
+        level.with_method(0),
+        level.with_method(6),
+        level.with_max_dictionary_size(64 << 10),
+        level.with_max_dictionary_size(3 << 20),
+    ] {
+        assert_eq!(
+            refused(ArchiveVersion::Rar50, settings),
+            ErrorKind::InvalidArgument
+        );
+    }
+    // RAR 5 declares at most 4 GiB; RAR 7 goes further.
+    assert_eq!(
+        refused(
+            ArchiveVersion::Rar50,
+            level.with_max_dictionary_size(8 << 30)
+        ),
+        ErrorKind::InvalidArgument
+    );
+}
+
+/// Every knob has a setter: settings built from another level by setting
+/// each one are the level's settings.
+#[test]
+fn every_setting_can_be_set() {
+    for target in [Rar50Settings::for_level(5).unwrap(), kept_level_5()] {
+        for level in 1..=4 {
+            let base = Rar50Settings::for_level(level).unwrap();
+            assert_ne!(base, target);
+            let rebuilt = base
+                .with_method(target.method())
+                .with_max_dictionary_size(target.max_dictionary_size())
+                .with_filter_search(target.filter_search())
+                .with_match_candidates(target.match_candidates())
+                .with_greedy(target.greedy())
+                .with_lazy_matching(target.lazy_matching())
+                .with_lazy_lookahead(target.lazy_lookahead())
+                .with_shortest_path(target.shortest_path())
+                .with_nice_match_length(target.nice_match_length())
+                .with_parse_passes(target.parse_passes())
+                .with_seeded_pricing(target.seeded_pricing())
+                .with_tree_impatience(target.tree_impatience())
+                .with_long_chains(target.long_chains())
+                .with_whole_member_shortest_path(target.whole_member_shortest_path())
+                .with_side_by_side(target.side_by_side())
+                .with_side_by_side_runs(target.side_by_side_runs());
+            assert_eq!(rebuilt, target, "from level {level}");
+        }
+    }
 }
