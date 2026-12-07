@@ -626,3 +626,118 @@ fn a_member_with_history_keeps_the_lazy_parse() {
     let parsed = encode_lz_member_with_history_and_options(second, first, 0, lazy).unwrap();
     assert!(history == parsed);
 }
+
+/// Level 2's parse: lazy, over four-byte chains alone, 8 candidates.
+fn level_two(dictionary: usize) -> EncodeOptions {
+    EncodeOptions::new(8)
+        .with_lazy_matching(true)
+        .with_lazy_lookahead(2)
+        .with_nice_match_length(512)
+        .with_max_match_distance(dictionary)
+}
+
+#[test]
+fn only_the_lazy_parse_over_short_chains_alone_walks_rows() {
+    let rows = |finder: &LazyFinder| matches!(finder.short, ShortSearch::Rows(_));
+    let allowance = Allowance::default();
+    let window = 1 << 20;
+    let input = vec![0; window + 3];
+    let finder = |options| LazyFinder::for_input(&input, window, options, &allowance).unwrap();
+    assert!(rows(&finder(level_two(window))));
+    // Rows start at a 1 MiB window filled with as many positions. The chains
+    // of a window half that, or of an input that fills fewer links, cost less.
+    let narrow = LazyFinder::for_input(&input, window - 1, level_two(window), &allowance).unwrap();
+    assert!(!rows(&narrow));
+    let short = LazyFinder::for_input(&input[1..], window, level_two(window), &allowance).unwrap();
+    assert!(!rows(&short));
+    // More candidates than a row holds, the long chains, the greedy parse and
+    // the shortest path keep the chains.
+    let mut deeper = level_two(window);
+    deeper.max_match_candidates = match_finder::ROW_POSITIONS + 1;
+    assert!(!rows(&finder(deeper)));
+    assert!(!rows(&finder(
+        long_options(8).with_max_match_distance(window)
+    )));
+    let greedy = level_two(window)
+        .with_lazy_matching(false)
+        .with_greedy(true);
+    assert!(!rows(&finder(greedy)));
+    assert!(!rows(&finder(level_two(window).with_optimal_parse(true))));
+    // A position past 256 MiB does not fit a row's slot.
+    assert!(match_finder::MatchRows::fit(window, (1 << 28) - 1));
+    assert!(!match_finder::MatchRows::fit(window, 1 << 28));
+    // What the planner charges for the chains covers the rows.
+    let charged = Allowance::limited(u64::MAX);
+    let finder = LazyFinder::for_input(&input, window, level_two(window), &charged).unwrap();
+    assert!(rows(&finder));
+    assert_eq!(charged.used(), match_finder::MatchRows::bytes());
+    assert!(charged.used() <= LazyFinder::bytes_for_window(window, level_two(window)));
+}
+
+/// Machine code after RAR's E8 filter: noise with a call to one of 4096
+/// targets every 5 to 15 bytes. Most four-byte chain candidates in it share
+/// only the hash, which the rows' tag bits skip.
+fn calls(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = noise(len, seed);
+    let picks = noise(len / 2, seed ^ 0xE8);
+    let mut at = 0;
+    let mut index = 0;
+    while at + 5 < len {
+        let pick = u32::from_le_bytes(picks[index..index + 4].try_into().unwrap());
+        out[at] = 0xE8;
+        out[at + 1..at + 5].copy_from_slice(&(pick % 4096).to_le_bytes());
+        at += 5 + (pick >> 28) as usize % 11;
+        index += 4;
+    }
+    out
+}
+
+/// The tokens level 2 codes for `input[start..]` after `input[..start]`,
+/// over rows and over chains.
+fn row_and_chain_tokens(input: &[u8], start: usize) -> (Vec<EncodeToken>, Vec<EncodeToken>) {
+    let options = level_two(1 << 20);
+    let allowance = Allowance::default();
+    let mut rows = member_finder_with_allowance(input, start, options, &allowance).unwrap();
+    assert!(matches!(rows.short, ShortSearch::Rows(_)));
+    let window = finder_window(options, input.len());
+    let mut chains = LazyFinder::with_allowance(window, options, &allowance).unwrap();
+    chains.insert_run(input, 0..start);
+    let parse = |finder: &mut LazyFinder| -> Vec<EncodeToken> {
+        let tokens: Buffer<EncodeToken> = lazy_tokens(
+            input,
+            start..input.len(),
+            MemberSearch::Lazy(finder),
+            options,
+            DISTANCE_TABLE_SIZE_50,
+            None,
+            &allowance,
+        )
+        .unwrap();
+        tokens.to_vec()
+    };
+    (parse(&mut rows), parse(&mut chains))
+}
+
+/// Rows hold the candidates the chains hold, in their order, and skip only
+/// ones that share no four bytes, so the parse codes the same tokens: on
+/// machine code, where most candidates are collisions, on text, where most
+/// share four bytes and the nice length ends the walk, and on near repeats.
+#[test]
+fn the_lazy_parse_codes_the_same_over_rows_as_over_chains() {
+    let len = 3 << 20;
+    for (name, input) in [
+        ("calls", calls(len, 3)),
+        ("words", words(len, 5)),
+        ("binary", binary(len, 7)),
+        ("noise", noise(len, 11)),
+    ] {
+        let start = 3 << 19;
+        let (rows, chains) = row_and_chain_tokens(&input, start);
+        assert!(rows == chains, "{name}");
+        assert_eq!(
+            replay_with_history(&input[..start], &rows),
+            input[start..],
+            "{name}"
+        );
+    }
+}
