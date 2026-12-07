@@ -955,6 +955,9 @@ fn piece_filters(
     progress: Option<&mut dyn FnMut(EncodeProgress) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<FilterSpec>> {
+    // A piece's encodes run beside the other pieces' searches, so they would
+    // only hold the stretches a side by side search holds, and wait on them.
+    let options = options.with_side_by_side(false);
     let past_offsets = file_offset
         .checked_add(data.len())
         .is_none_or(|end| end > FILTER_REACH);

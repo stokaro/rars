@@ -777,6 +777,46 @@ fn absorbs_tail(plan: &CompressPlan, unread: u64) -> bool {
     member_run_size(plan) < run_size(plan) && !next_run_searches_tree(plan, unread)
 }
 
+/// The fewest threads that search a member's runs side by side.
+///
+/// A job a run seeds a tree from the dictionary before each run but its
+/// first, which side by side search saves; one job searched side by side
+/// waits for its slowest thread at the end of every stretch instead. On the
+/// #403 bench three, four and six threads coded the text, Rust sources,
+/// tree and binaries at ArcForge's level 5 in less time side by side, and
+/// two threads in more.
+const SIDE_BY_SIDE_THREADS: usize = 3;
+
+/// The plan the runs of members planned with `admission` are coded by, and
+/// what each job of them is admitted with.
+///
+/// Where `plan` asks for its runs to be searched side by side
+/// ([`CompressPlan::for_runs`]), they are, given at least
+/// [`SIDE_BY_SIDE_THREADS`] threads and room in `memory_limit` for what the
+/// search holds ahead beside the job, which the job is then admitted with.
+/// Otherwise they are coded a job a run, as without. The archive is the same
+/// either way, so this decides only how fast it is written.
+fn side_by_side_runs(
+    plan: CompressPlan,
+    admission: u64,
+    memory_limit: u64,
+    threads: usize,
+) -> (CompressPlan, u64) {
+    let options = plan.encode_options;
+    if !options.side_by_side {
+        return (plan, admission);
+    }
+    let admitted = admission.saturating_add(crate::codec::rar50::side_by_side_workspace(options));
+    if threads >= SIDE_BY_SIDE_THREADS && admitted <= memory_limit {
+        return (plan, admitted);
+    }
+    let plan = CompressPlan {
+        encode_options: options.with_side_by_side(false),
+        ..plan
+    };
+    (plan, admission)
+}
+
 /// How many of a member's runs one block job codes back to back.
 ///
 /// A run that follows another in its member seeds a tree from the dictionary
@@ -795,6 +835,10 @@ fn absorbs_tail(plan: &CompressPlan, unread: u64) -> bool {
 /// count only as far as the budget holds a job for each, and a job of more
 /// than a dictionary holds whole dictionaries of runs: every job seeds a
 /// dictionary of history, so one thread codes the member a dictionary a job.
+///
+/// A job that searches side by side ([`EncodeOptions::side_by_side`]) spreads
+/// its search and pricing over the threads itself, so its member is coded in
+/// as few jobs as the budget allows, as on one thread.
 fn runs_per_job(
     plan: &CompressPlan,
     largest: u64,
@@ -814,7 +858,12 @@ fn runs_per_job(
         largest.div_ceil(run)
     }
     .max(1);
-    let mut threads = threads.max(1) as u64;
+    // A job that searches side by side spreads over the threads itself.
+    let mut threads = if plan.encode_options.side_by_side {
+        1
+    } else {
+        threads.max(1) as u64
+    };
     if dictionary > 1 {
         threads = threads
             .min(memory_limit / joined_admission(plan, admission, 1, memory_limit))
@@ -1909,6 +1958,7 @@ impl WaveWorkspace {
         let scratch = |reach: u64, block: usize| {
             if options.optimal_parse {
                 super::block_job_lz_workspace(reach, block, options.parse_passes)
+                    .saturating_add(crate::codec::rar50::side_by_side_workspace(options))
             } else {
                 lazy_parse_workspace(options, usize::try_from(reach).unwrap_or(usize::MAX), block)
             }
@@ -2308,14 +2358,21 @@ fn compress_members_whole(
                 run_filters,
                 by_shortest_path,
             } = kind;
+            let (runs_plan, admission) = side_by_side_runs(
+                match &shortest_plan {
+                    Some(shortest_plan) if by_shortest_path => shortest_plan,
+                    _ => plan,
+                }
+                .for_runs(),
+                admission,
+                resources.memory_limit(),
+                crate::parallel::threads(),
+            );
             compress_fallback_members(
                 start,
                 &sources[start..end],
                 &integrity[start..end],
-                match &shortest_plan {
-                    Some(shortest_plan) if by_shortest_path => shortest_plan,
-                    _ => plan,
-                },
+                &runs_plan,
                 run_filters,
                 required,
                 admission,
@@ -7192,6 +7249,155 @@ mod tests {
             code_with(&pair, &plan, 8, Some(tight)) == packed,
             "8 threads"
         );
+    }
+
+    /// Runs asked to be searched side by side are, given the threads and room
+    /// beside the job for what the search holds ahead, and are admitted with
+    /// it; short of either they go a job a run, admitted as planned.
+    #[test]
+    fn runs_are_searched_side_by_side_given_threads_and_room() {
+        let options = super::super::Rar50Settings::side_by_side_shortest_path()
+            .encode_options(32 << 20)
+            .unwrap();
+        let plan = CompressPlan {
+            algorithm_version: 0,
+            encode_options: options,
+            dictionary_size: 32 << 20,
+            block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+            solid: false,
+            method: 5,
+            filter_policy: FilterPolicy::Auto,
+            candidates: vec![options],
+            blake2sp: true,
+        }
+        .for_runs();
+        assert!(plan.encode_options.side_by_side);
+        let ahead = crate::codec::rar50::side_by_side_workspace(plan.encode_options);
+        let admission = 100 << 20;
+        let granted = |threads: usize, limit: u64| {
+            let (runs, admitted) = side_by_side_runs(plan.clone(), admission, limit, threads);
+            assert_eq!(runs.candidates, plan.candidates);
+            let side_by_side = runs.encode_options.side_by_side;
+            assert_eq!(
+                runs.encode_options,
+                plan.encode_options.with_side_by_side(side_by_side)
+            );
+            assert_eq!(admitted, admission + if side_by_side { ahead } else { 0 });
+            side_by_side
+        };
+        assert!(granted(SIDE_BY_SIDE_THREADS, admission + ahead));
+        assert!(granted(64, u64::MAX));
+        assert!(!granted(SIDE_BY_SIDE_THREADS - 1, u64::MAX));
+        assert!(!granted(1, u64::MAX));
+        assert!(!granted(64, admission + ahead - 1));
+        let in_turn = CompressPlan {
+            encode_options: options,
+            ..plan.clone()
+        };
+        let (runs, admitted) = side_by_side_runs(in_turn.clone(), admission, u64::MAX, 64);
+        assert_eq!(runs.encode_options, in_turn.encode_options);
+        assert_eq!(admitted, admission);
+    }
+
+    /// Settings that ask for it search a member coded in runs side by side,
+    /// in one job, where they have the threads, and code it as the same
+    /// member searched one descent at a time in a job a run does, at any
+    /// thread count. The member is several windows long, so each stretch
+    /// searched side by side takes slots descents of it can still reach.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn level_five_searches_a_member_in_runs_side_by_side_alike_on_any_thread_count() {
+        const KIB: usize = 1024;
+        let dictionary = 256 * KIB;
+        let options = super::super::Rar50Settings::side_by_side_shortest_path()
+            .encode_options(dictionary as u64)
+            .unwrap();
+        let runs = options.for_runs();
+        assert!(!options.side_by_side && runs.side_by_side);
+        assert_eq!(runs.max_match_candidates, options.max_match_candidates);
+        assert_eq!(runs.for_runs(), runs);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut text = |len: usize| {
+            const WORDS: [&str; 10] = [
+                "run", "side", "by", "tree", "search", "the", "of", "window", "match", "stretch",
+            ];
+            let mut out = Vec::with_capacity(len + 16);
+            while out.len() < len {
+                let pick = next();
+                out.extend_from_slice(WORDS[pick as usize % WORDS.len()].as_bytes());
+                out.push(if pick.is_multiple_of(11) { b'\n' } else { b' ' });
+            }
+            out.truncate(len);
+            out
+        };
+        let (small, large) = (text(24 * KIB), text(704 * KIB));
+        let plan = CompressPlan {
+            algorithm_version: 0,
+            encode_options: options,
+            dictionary_size: dictionary as u64,
+            block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+            solid: false,
+            method: 3,
+            filter_policy: FilterPolicy::Auto,
+            candidates: vec![options],
+            blake2sp: true,
+        };
+        let in_turn = CompressPlan {
+            encode_options: options.with_side_by_side_runs(false),
+            candidates: vec![options.with_side_by_side_runs(false)],
+            ..plan.clone()
+        };
+        // Too little to code the large member whole, which goes in runs.
+        let limit =
+            super::super::plan::whole_member_routing_workspace(large.len() as u64, &plan) - 1;
+        let sources = [
+            EntrySource::from_bytes(small.clone()),
+            EntrySource::from_bytes(large.clone()),
+        ];
+        let scratch = crate::scratch::case("level-five-side-by-side");
+        let code = |plan: &CompressPlan, threads: usize| -> Vec<Vec<u8>> {
+            crate::parallel::private_pool(threads).install(|| {
+                super::super::plan::with_filter_search_bytes(256 * KIB, || {
+                    let resources = WriterResources::default()
+                        .with_temp_dir(&*scratch)
+                        .with_memory_limit(limit);
+                    let mut coded =
+                        compress_members_reporting(&sources, plan.clone(), &resources, &|_| true)
+                            .unwrap();
+                    let packed = coded
+                        .iter_mut()
+                        .map(|member| {
+                            let mut packed = Vec::new();
+                            member
+                                .packed
+                                .copy_to(&mut packed, &WriterResources::default())
+                                .unwrap();
+                            packed
+                        })
+                        .collect();
+                    drop(coded);
+                    assert_eq!(resources.workspace_in_use(), 0);
+                    packed
+                })
+            })
+        };
+        let one = code(&in_turn, 1);
+        for threads in [1, 2, 3, 4, 8] {
+            assert!(
+                code(&plan, threads) == one,
+                "{threads} threads side by side changed a member"
+            );
+        }
+        assert!(code(&in_turn, 8) == one, "8 threads in turn");
     }
 
     /// A solid chain with lazy settings over long chains that keep the

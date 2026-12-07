@@ -226,6 +226,33 @@ impl Rar50Settings {
         self
     }
 
+    /// Whether the shortest-path parse searches a block's positions side by
+    /// side.
+    pub const fn side_by_side(&self) -> bool {
+        self.encode.side_by_side
+    }
+
+    /// Let the shortest-path parse search a block's positions side by side,
+    /// split between threads by hash. The archive is the same at any thread
+    /// count.
+    pub const fn with_side_by_side(mut self, enabled: bool) -> Self {
+        self.encode = self.encode.with_side_by_side(enabled);
+        self
+    }
+
+    /// Whether a member coded in runs is searched side by side in one job.
+    pub const fn side_by_side_runs(&self) -> bool {
+        self.encode.side_by_side_runs
+    }
+
+    /// Search a member coded in runs side by side in one job, from three
+    /// threads on, rather than a job a run. The archive is the same at any
+    /// thread count. No level uses it.
+    pub const fn with_side_by_side_runs(mut self, enabled: bool) -> Self {
+        self.encode = self.encode.with_side_by_side_runs(enabled);
+        self
+    }
+
     /// The encoder's options for a dictionary of `dictionary_size` bytes.
     pub(super) fn encode_options(&self, dictionary_size: u64) -> Result<EncodeOptions> {
         let distance = usize::try_from(dictionary_size).map_err(|_| {
@@ -247,6 +274,20 @@ impl Rar50Settings {
             .with_tree_impatience(2)
             .with_long_chains(true)
             .with_whole_member_shortest_path(Some((32, 2)))
+    }
+
+    /// A shortest-path level that searches a member coded in runs side by
+    /// side, as ArcForge's level 5 does: what the tests of that search write.
+    #[cfg(test)]
+    pub(super) fn side_by_side_shortest_path() -> Self {
+        Self::for_level(5)
+            .expect("level 5 has settings")
+            .with_max_dictionary_size(8 << 20)
+            .with_match_candidates(12)
+            .with_nice_match_length(128)
+            .with_parse_passes(2)
+            .with_tree_impatience(1)
+            .with_side_by_side_runs(true)
     }
 
     /// Refuses settings the writer cannot honour for `target`.
