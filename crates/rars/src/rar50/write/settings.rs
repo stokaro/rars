@@ -201,12 +201,41 @@ impl Rar50Settings {
         self
     }
 
+    /// The nice length of the shortest path a whole member takes instead of
+    /// the lazy parse over long chains.
+    pub const fn whole_member_shortest_path(&self) -> Option<usize> {
+        self.encode.whole_member_shortest_path
+    }
+
+    /// With long chains, parse a whole member of more than 2 KiB and at most
+    /// 4 MiB by shortest path where its samples say that does better,
+    /// stopping searches at `nice` bytes. `None` parses every member lazily.
+    pub const fn with_whole_member_shortest_path(mut self, nice: Option<usize>) -> Self {
+        self.encode = self.encode.with_whole_member_shortest_path(nice);
+        self
+    }
+
     /// The encoder's options for a dictionary of `dictionary_size` bytes.
     pub(super) fn encode_options(&self, dictionary_size: u64) -> Result<EncodeOptions> {
         let distance = usize::try_from(dictionary_size).map_err(|_| {
             Error::InvalidArgument("RAR 5 dictionary size exceeds this platform's address space")
         })?;
         Ok(self.encode.with_max_match_distance(distance))
+    }
+
+    /// A lazy level over long chains that parses most whole members of 2 KiB
+    /// to 4 MiB by shortest path: what the tests of those mechanisms write.
+    #[cfg(test)]
+    pub(super) fn lazy_over_long_chains() -> Self {
+        Self::for_level(3)
+            .expect("level 3 has settings")
+            .with_shortest_path(false)
+            .with_lazy_lookahead(1)
+            .with_nice_match_length(128)
+            .with_parse_passes(1)
+            .with_tree_impatience(2)
+            .with_long_chains(true)
+            .with_whole_member_shortest_path(Some(32))
     }
 
     /// Refuses settings the writer cannot honour for `target`.

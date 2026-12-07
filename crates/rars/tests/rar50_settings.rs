@@ -196,7 +196,8 @@ fn every_setting_can_be_set() {
                 .with_nice_match_length(target.nice_match_length())
                 .with_parse_passes(target.parse_passes())
                 .with_tree_impatience(target.tree_impatience())
-                .with_long_chains(target.long_chains());
+                .with_long_chains(target.long_chains())
+                .with_whole_member_shortest_path(target.whole_member_shortest_path());
             assert_eq!(rebuilt, target, "from level {level}");
         }
     }
@@ -217,5 +218,11 @@ fn a_lazy_parse_over_long_chains_reads_back() {
         let bytes = with_settings(ArchiveVersion::Rar50, solid, long);
         assert!(bytes != with_settings(ArchiveVersion::Rar50, solid, lazy));
         read_back(bytes);
+    }
+    // Most members from 2 KiB to 4 MiB by shortest path instead.
+    let whole = long.with_whole_member_shortest_path(Some(32));
+    assert_eq!(whole.whole_member_shortest_path(), Some(32));
+    for solid in [false, true] {
+        read_back(with_settings(ArchiveVersion::Rar50, solid, whole));
     }
 }
