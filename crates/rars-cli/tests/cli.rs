@@ -4917,7 +4917,9 @@ fn partial_set_fixture(root: &Path, format: &str) -> (Vec<PathBuf>, Vec<(String,
     let tree = root.join("tree");
     fs::create_dir_all(&tree).unwrap();
     let mut files = Vec::new();
-    for (index, len) in [100, 2_500, 60, 700, 30, 3_000, 200, 900, 50]
+    // The last file is larger than a volume, so the last volume always holds
+    // the end of a split member, however long the headers before it are.
+    for (index, len) in [100, 2_500, 60, 700, 30, 3_000, 200, 900, 1_500]
         .into_iter()
         .enumerate()
     {
