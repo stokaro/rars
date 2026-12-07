@@ -1195,14 +1195,17 @@ fn probe_members(sources: &[EntrySource], coding: &Coding<'_>) -> Result<Option<
 }
 
 /// What a probe sample packs to coded on its own by the lazy parse of level 2,
-/// unfiltered: about the least any level above the greedy one saves.
+/// or the one the plan's [`EncodeOptions::screening`] names, unfiltered: about
+/// the least any level above the greedy one saves.
+///
+/// [`EncodeOptions::screening`]: crate::codec::rar50::EncodeOptions::screening
 fn probe_packed_len(
     sample: &[u8],
     plan: &CompressPlan,
     cancelled: &dyn Fn() -> bool,
     allowance: &Allowance,
 ) -> Result<usize> {
-    let options = super::filter_policy::encode_options_for_level(Some(2), sample.len() as u64)?;
+    let options = probe_options(plan, sample.len())?;
     let packed = crate::codec::rar50::encode_owned_member(
         sample,
         None,
@@ -1210,6 +1213,24 @@ fn probe_packed_len(
         Some(&mut |_| !cancelled()),
     )?;
     Ok(packed.len())
+}
+
+/// The lazy parse a store probe codes a sample of `len` bytes with.
+pub(super) fn probe_options(
+    plan: &CompressPlan,
+    len: usize,
+) -> Result<crate::codec::rar50::EncodeOptions> {
+    match plan.encode_options.screening {
+        Some(screening) => Ok(crate::codec::rar50::EncodeOptions::new(
+            screening.probe_match_candidates,
+        )
+        .with_max_match_distance(len)
+        .with_lazy_matching(true)
+        .with_lazy_lookahead(screening.probe_lazy_lookahead)
+        .with_nice_match_length(screening.probe_nice_match_length)
+        .with_parse_passes(screening.probe_parse_passes)),
+        None => super::filter_policy::encode_options_for_level(Some(2), len as u64),
+    }
 }
 
 fn compress_members_as_planned(

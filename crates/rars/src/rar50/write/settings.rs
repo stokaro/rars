@@ -1,6 +1,6 @@
 //! A RAR 5 compression level the caller sets knob by knob.
 
-use crate::codec::rar50::EncodeOptions;
+use crate::codec::rar50::{EncodeOptions, Rar50Screening};
 use crate::error::{Error, Result};
 
 /// What the RAR 5 and RAR 7 writer does to compress, in place of a level of
@@ -185,6 +185,21 @@ impl Rar50Settings {
     /// as four, 2 also stops at a hash collision.
     pub const fn with_tree_impatience(mut self, impatience: u8) -> Self {
         self.encode = self.encode.with_tree_impatience(impatience);
+        self
+    }
+
+    /// What the writer measures with where it does not code with these
+    /// settings' parse, or `None` to measure as rars's levels do.
+    pub const fn screening(&self) -> Option<Rar50Screening> {
+        self.encode.screening
+    }
+
+    /// Measure the filter search and the store probe with `screening`
+    /// instead of the values rars's levels hold, so that these settings
+    /// write the same whatever the levels become. `None` follows the
+    /// levels.
+    pub const fn with_screening(mut self, screening: Option<Rar50Screening>) -> Self {
+        self.encode = self.encode.with_screening(screening);
         self
     }
 

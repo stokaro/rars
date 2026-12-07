@@ -200,3 +200,13 @@ fn every_setting_can_be_set() {
         }
     }
 }
+
+/// What this fork adds to a level's settings is a knob no level of the
+/// ladder turns on, so the ladder writes what upstream's writes.
+#[test]
+fn no_level_turns_on_a_fork_knob() {
+    for level in 1..=5 {
+        let settings = Rar50Settings::for_level(level).unwrap();
+        assert_eq!(settings.screening(), None, "level {level}");
+    }
+}
