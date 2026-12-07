@@ -197,7 +197,9 @@ fn every_setting_can_be_set() {
                 .with_parse_passes(target.parse_passes())
                 .with_tree_impatience(target.tree_impatience())
                 .with_long_chains(target.long_chains())
-                .with_whole_member_shortest_path(target.whole_member_shortest_path());
+                .with_whole_member_shortest_path(target.whole_member_shortest_path())
+                .with_side_by_side(target.side_by_side())
+                .with_side_by_side_runs(target.side_by_side_runs());
             assert_eq!(rebuilt, target, "from level {level}");
         }
     }
@@ -224,5 +226,19 @@ fn a_lazy_parse_over_long_chains_reads_back() {
     assert_eq!(whole.whole_member_shortest_path(), Some((32, 2)));
     for solid in [false, true] {
         read_back(with_settings(ArchiveVersion::Rar50, solid, whole));
+    }
+}
+
+/// Searching side by side changes no byte, at any thread count.
+#[test]
+fn searching_side_by_side_writes_the_same_archive() {
+    let level = Rar50Settings::for_level(4).unwrap();
+    let plain = with_settings(ArchiveVersion::Rar50, false, level);
+    for settings in [
+        level.with_side_by_side(true),
+        level.with_side_by_side_runs(true),
+    ] {
+        assert!(settings.side_by_side() || settings.side_by_side_runs());
+        assert!(with_settings(ArchiveVersion::Rar50, false, settings) == plain);
     }
 }

@@ -771,6 +771,10 @@ pub(crate) struct TreeMatchFinder {
     /// Positions before this count as fallen out of the window. Only a
     /// [`SeedTree`] raises it from zero.
     oldest: usize,
+    /// Where [`Self::matches_side_by_side`] sets aside the links of the
+    /// positions its stretch overwrites, kept for the next stretch.
+    #[cfg(feature = "write")]
+    aside: Option<Links>,
 }
 
 impl TreeMatchFinder {
@@ -857,6 +861,8 @@ impl TreeMatchFinder {
             mask: window - 1,
             shift: 0,
             oldest: 0,
+            #[cfg(feature = "write")]
+            aside: None,
         })
     }
 
@@ -1154,6 +1160,149 @@ impl TreeMatchFinder {
         self.mask + 1
     }
 
+    /// The most positions [`Self::matches_side_by_side`] searches at once,
+    /// up to `longest`: no more than a quarter of the window, so that the
+    /// links it sets aside stay small beside the tree's.
+    #[cfg(feature = "write")]
+    pub(crate) fn side_by_side_stretch(&self, longest: usize) -> usize {
+        longest.min((self.mask + 1) / 4).max(1)
+    }
+
+    /// What [`Self::matches_side_by_side`] sets aside for a stretch of up to
+    /// `stretch` positions: two links each, at most four bytes a link.
+    #[cfg(feature = "write")]
+    pub(crate) const fn aside_bytes(stretch: usize) -> usize {
+        2 * stretch * size_of::<u32>()
+    }
+
+    /// The runs [`Self::matches`] reports at each of `positions` that
+    /// `wanted` marks (indexed from `positions.start`), compared to
+    /// `len_limit(pos)` and reported to `max_distance(pos)`, with the descents
+    /// split by hash into `shares` shares for the threads to take, at most
+    /// [`SideBySide::MOST_SHARES`]. Every hash's positions still go in in
+    /// order, so the tree and the runs come out the same for any `shares`,
+    /// and the same as [`Self::matches`] at each position in turn.
+    /// `positions` must be no longer than [`Self::side_by_side_stretch`].
+    ///
+    /// A position goes in where the position a window before it was, and
+    /// descents side by side could reach that one before or after another
+    /// thread overwrites it, where in turn they reach it before. So the links
+    /// of the positions the stretch overwrites are set aside first, and
+    /// descents read and write those positions' links there; no descent of
+    /// the stretch can tell. Afterwards they are put back where no position
+    /// went in, as the descents in turn would have left them.
+    #[cfg(feature = "write")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matches_side_by_side(
+        &mut self,
+        input: &[u8],
+        positions: std::ops::Range<usize>,
+        wanted: &[bool],
+        len_limit: &(impl Fn(usize) -> usize + Sync),
+        max_distance: &(impl Fn(usize) -> usize + Sync),
+        cut: Cut,
+        shares: usize,
+    ) -> std::result::Result<SideBySide, crate::codec::Error> {
+        debug_assert_eq!(wanted.len(), positions.len());
+        assert!(
+            positions.len() <= self.side_by_side_stretch(positions.len()),
+            "a stretch no longer than a quarter of the window"
+        );
+        // A position too near the end for a match is not searched.
+        debug_assert!(positions
+            .clone()
+            .zip(wanted)
+            .all(|(pos, &wanted)| !wanted || pos + Self::MIN_MATCH <= input.len()));
+        let end = positions
+            .end
+            .min(input.len().saturating_sub(Self::MIN_MATCH - 1));
+        let split = HashShares::balanced(
+            input,
+            positions.start..end,
+            shares.min(SideBySide::MOST_SHARES),
+        );
+        let shares = split.bounds.len() - 1;
+        let allowance = self.allowance();
+        // The positions a window before those that go in, whose slots they
+        // take.
+        let window = self.mask + 1;
+        let overwritten =
+            positions.start.max(window) - window..end.max(positions.start).max(window) - window;
+        self.set_aside(overwritten.clone(), &allowance)?;
+        let this = &*self;
+        let outputs: Vec<std::sync::Mutex<Option<ShareRuns>>> =
+            (0..shares).map(|_| std::sync::Mutex::new(None)).collect();
+        let descend = |share: usize| {
+            let (low, most) = split.owned_products(share);
+            let mut found = ShareRuns {
+                counts: Buffer::new(&allowance),
+                runs: Buffer::new(&allowance),
+                failed: None,
+            };
+            let mut block = positions.start;
+            'blocks: while block < end {
+                let last = (block + 64).min(end);
+                let mut owned =
+                    owned_positions(&input[block..last + Self::MIN_MATCH - 1], low, most);
+                while owned != 0 {
+                    let pos = block + owned.trailing_zeros() as usize;
+                    owned &= owned - 1;
+                    if !wanted[pos - positions.start] {
+                        continue;
+                    }
+                    let before = found.runs.len();
+                    let hash = this.hash(input, pos);
+                    let result = this
+                        .descend_aside(
+                            input,
+                            pos,
+                            hash,
+                            len_limit(pos),
+                            max_distance(pos),
+                            cut,
+                            overwritten.clone(),
+                            &mut found.runs,
+                        )
+                        .and_then(|()| found.counts.push((found.runs.len() - before) as u32));
+                    if let Err(error) = result {
+                        found.failed = Some(error);
+                        break 'blocks;
+                    }
+                }
+                block = last;
+            }
+            *outputs[share].lock().expect("no share panics") = Some(found);
+        };
+        crate::parallel::spread(shares, descend);
+        self.put_back(overwritten, |pos| !wanted[pos + window - positions.start]);
+        let mut taken = Vec::with_capacity(shares);
+        for output in outputs {
+            let found = output
+                .into_inner()
+                .expect("no share panics")
+                .expect("every share ran");
+            if let Some(error) = found.failed {
+                return Err(error);
+            }
+            taken.push(ShareTaken {
+                counts: found.counts,
+                runs: found.runs,
+                count_at: 0,
+                run_at: 0,
+            });
+        }
+        let mut owner = vec![0u8; SideBySide::OWNER_BYTES];
+        for share in 0..shares {
+            for bucket in split.owned(share) {
+                owner[bucket] = share as u8;
+            }
+        }
+        Ok(SideBySide {
+            owner,
+            shares: taken,
+        })
+    }
+
     // The scalar specialization is retained for differential tests only.
     fn matches_with_extension<const FAST: bool>(
         &mut self,
@@ -1166,6 +1315,138 @@ impl TreeMatchFinder {
     ) -> std::result::Result<(), crate::codec::Error> {
         let hash = self.hash(input, pos);
         self.descend::<FAST>(input, pos, hash, len_limit, max_distance, cut, Some(out))
+    }
+
+    /// Copies the links of `overwritten` aside, for
+    /// [`Self::matches_side_by_side`].
+    #[cfg(feature = "write")]
+    fn set_aside(
+        &mut self,
+        overwritten: std::ops::Range<usize>,
+        allowance: &Allowance,
+    ) -> Result<()> {
+        let links = 2 * overwritten.len();
+        let fits = match (&self.son, &self.aside) {
+            (Links::Wide(_), Some(Links::Wide(aside))) => aside.len() >= links,
+            (Links::Narrow(_), Some(Links::Narrow(aside))) => aside.0.len() >= 3 * links,
+            _ => false,
+        };
+        if !fits {
+            self.aside = None;
+            self.aside = Some(match &self.son {
+                Links::Wide(_) => {
+                    Links::Wide(Buffer::filled_with(links, || AtomicU32::new(0), allowance)?)
+                }
+                Links::Narrow(_) => Links::Narrow(NarrowLinks(Buffer::filled_with(
+                    3 * links,
+                    || AtomicU8::new(0),
+                    allowance,
+                )?)),
+            });
+        }
+        let (shift, mask) = (self.shift, self.mask);
+        let slots = overwritten.map(|pos| pos.wrapping_add(shift) & mask);
+        match (&mut self.son, &mut self.aside) {
+            (Links::Wide(son), Some(Links::Wide(aside))) => {
+                for (at, slot) in slots.enumerate() {
+                    for side in 0..2 {
+                        *aside[2 * at + side].get_mut() = *son[2 * slot + side].get_mut();
+                    }
+                }
+            }
+            (Links::Narrow(son), Some(Links::Narrow(aside))) => {
+                for (at, slot) in slots.enumerate() {
+                    for byte in 0..6 {
+                        *aside.0[6 * at + byte].get_mut() = *son.0[6 * slot + byte].get_mut();
+                    }
+                }
+            }
+            _ => unreachable!("the links aside are the tree's kind"),
+        }
+        Ok(())
+    }
+
+    /// Puts the links set aside for `overwritten` back for each position
+    /// `kept` says nothing went in over.
+    #[cfg(feature = "write")]
+    fn put_back(&mut self, overwritten: std::ops::Range<usize>, kept: impl Fn(usize) -> bool) {
+        let (shift, mask) = (self.shift, self.mask);
+        let slots = overwritten
+            .clone()
+            .map(|pos| (pos, pos.wrapping_add(shift) & mask));
+        match (&mut self.son, &mut self.aside) {
+            (Links::Wide(son), Some(Links::Wide(aside))) => {
+                for (at, (pos, slot)) in slots.enumerate() {
+                    if kept(pos) {
+                        for side in 0..2 {
+                            *son[2 * slot + side].get_mut() = *aside[2 * at + side].get_mut();
+                        }
+                    }
+                }
+            }
+            (Links::Narrow(son), Some(Links::Narrow(aside))) => {
+                for (at, (pos, slot)) in slots.enumerate() {
+                    if kept(pos) {
+                        for byte in 0..6 {
+                            *son.0[6 * slot + byte].get_mut() = *aside.0[6 * at + byte].get_mut();
+                        }
+                    }
+                }
+            }
+            _ => debug_assert!(overwritten.is_empty(), "links were set aside"),
+        }
+    }
+
+    /// [`Self::descend`] for [`Self::matches_side_by_side`], with the links of
+    /// `overwritten` read and written where [`Self::set_aside`] put them.
+    #[cfg(feature = "write")]
+    #[allow(clippy::too_many_arguments)]
+    fn descend_aside(
+        &self,
+        input: &[u8],
+        pos: usize,
+        hash: usize,
+        len_limit: usize,
+        max_distance: usize,
+        cut: Cut,
+        overwritten: std::ops::Range<usize>,
+        out: &mut Buffer<(u32, u32)>,
+    ) -> std::result::Result<(), crate::codec::Error> {
+        let first = overwritten.start;
+        let count = overwritten.len();
+        match (&self.son, &self.aside) {
+            (Links::Wide(live), Some(Links::Wide(aside))) => self.descend_in::<true, _>(
+                &Aside {
+                    live,
+                    aside,
+                    first,
+                    count,
+                },
+                input,
+                pos,
+                hash,
+                len_limit,
+                max_distance,
+                cut,
+                Some(out),
+            ),
+            (Links::Narrow(live), Some(Links::Narrow(aside))) => self.descend_in::<true, _>(
+                &Aside {
+                    live,
+                    aside,
+                    first,
+                    count,
+                },
+                input,
+                pos,
+                hash,
+                len_limit,
+                max_distance,
+                cut,
+                Some(out),
+            ),
+            _ => unreachable!("matches_side_by_side sets links aside first"),
+        }
     }
 
     /// The descent of [`Self::matches`], reporting to `out` when there is one.
@@ -1557,6 +1838,67 @@ impl<S: Son> Son for Journaled<'_, S> {
     }
 }
 
+/// A tree's links while a stretch of positions goes in side by side: those
+/// of the `count` positions from `first`, whose slots the stretch takes, are
+/// read and written in a copy set aside, where the stretch leaves them as
+/// they were for any descent of it that reaches them.
+#[cfg(feature = "write")]
+struct Aside<'a, S> {
+    live: &'a S,
+    aside: &'a S,
+    first: usize,
+    count: usize,
+}
+
+#[cfg(feature = "write")]
+impl<S: Son> Aside<'_, S> {
+    /// Which links hold `owner`'s link at `index`, and where.
+    #[inline(always)]
+    fn route(&self, owner: usize, index: usize) -> (&S, usize) {
+        let at = owner.wrapping_sub(self.first);
+        if at < self.count {
+            (self.aside, 2 * at + (index & 1))
+        } else {
+            (self.live, index)
+        }
+    }
+}
+
+#[cfg(feature = "write")]
+impl<S: Son> Son for Aside<'_, S> {
+    #[inline(always)]
+    fn child(&self, reference: usize, owner: usize, index: usize) -> usize {
+        let (links, index) = self.route(owner, index);
+        links.child(reference, owner, index)
+    }
+
+    #[inline(always)]
+    fn next(&self, reference: usize, owner: usize, index: usize) -> usize {
+        let (links, index) = self.route(owner, index);
+        links.next(reference, owner, index)
+    }
+
+    #[inline(always)]
+    fn hang(&self, owner: usize, index: usize, child: usize) {
+        let (links, index) = self.route(owner, index);
+        links.hang(owner, index, child);
+    }
+
+    #[inline(always)]
+    fn hang_near(&self, owner: usize, index: usize, child: usize) {
+        let (links, index) = self.route(owner, index);
+        links.hang_near(owner, index, child);
+    }
+
+    fn raw(&self, index: usize) -> u32 {
+        self.live.raw(index)
+    }
+
+    fn set_raw(&self, index: usize, raw: u32) {
+        self.live.set_raw(index, raw);
+    }
+}
+
 /// How many threads, by hash, to put `positions` of history into a tree on:
 /// as many as this thread may fan out to, but no more than give each a share
 /// worth its while, since every share reads every position to find its own.
@@ -1694,6 +2036,57 @@ impl HashShares {
             share => share,
         };
         self.bounds[range]..self.bounds[range + 1]
+    }
+}
+
+/// What one share of [`TreeMatchFinder::matches_side_by_side`] found.
+#[cfg(feature = "write")]
+struct ShareRuns {
+    /// How many runs each position the share owns reported, in order.
+    counts: Buffer<u32>,
+    runs: Buffer<(u32, u32)>,
+    failed: Option<crate::codec::Error>,
+}
+
+/// The runs of a batch of descents made side by side, handed out position by
+/// position in order ([`Self::take`]).
+#[cfg(feature = "write")]
+pub(crate) struct SideBySide {
+    /// The share that owns each hash bucket.
+    owner: Vec<u8>,
+    /// Each share's counts and runs.
+    shares: Vec<ShareTaken>,
+}
+
+/// One share's runs, and how far into them [`SideBySide::take`] has read.
+#[cfg(feature = "write")]
+struct ShareTaken {
+    counts: Buffer<u32>,
+    runs: Buffer<(u32, u32)>,
+    count_at: usize,
+    run_at: usize,
+}
+
+#[cfg(feature = "write")]
+impl SideBySide {
+    /// The size of the table naming each hash bucket's share.
+    pub(crate) const OWNER_BYTES: usize = 1 << HashShares::BUCKET_BITS;
+
+    /// The most shares a stretch is split into: as many as a byte of the
+    /// owner table can name.
+    pub(crate) const MOST_SHARES: usize = u8::MAX as usize + 1;
+
+    /// The runs of the next wanted position, `pos`: positions must be taken
+    /// in order, each wanted one once.
+    pub(crate) fn take(&mut self, input: &[u8], pos: usize) -> &[(u32, u32)] {
+        let bytes = [input[pos], input[pos + 1], input[pos + 2], input[pos + 3]];
+        let bucket = HashShares::bucket(mix(u32::from_le_bytes(bytes), TreeMatchFinder::HASH_BITS));
+        let share = &mut self.shares[usize::from(self.owner[bucket])];
+        let count = share.counts[share.count_at] as usize;
+        share.count_at += 1;
+        let taken = &share.runs[share.run_at..share.run_at + count];
+        share.run_at += count;
+        taken
     }
 }
 
@@ -2725,6 +3118,90 @@ mod tests {
                     );
                 }
             });
+        }
+    }
+
+    /// Descents side by side, a stretch at a time, find at each position what
+    /// descents one at a time find, and build the same tree, however many
+    /// shares they are split into and threads run them. The window wraps
+    /// several times, so slots are reused while a stretch runs, in trees of
+    /// either kind of link.
+    #[test]
+    #[cfg(all(feature = "write", feature = "parallel"))]
+    fn side_by_side_descents_find_what_descents_in_order_find() {
+        const KIB: usize = 1024;
+        let input = skewed_input(1280 * KIB);
+        let window = 128 * KIB;
+        let nice = 48;
+        let allowance = super::Allowance::default();
+        let tree = |wide: bool| {
+            if wide {
+                TreeMatchFinder::with_wide_links(window)
+            } else {
+                TreeMatchFinder::with_allowance(window, &allowance).unwrap()
+            }
+        };
+        for (impatience, wide) in [(0, false), (1, false), (1, true)] {
+            let cut = Cut::new(16, impatience);
+            let len_limit = |pos: usize| (input.len() - pos).min(nice);
+            let max_distance = |pos: usize| pos.min(window - 1);
+            // Every seventh position is left out, as noise would be.
+            let wanted = |pos: usize| pos % 7 != 3 && pos + 4 <= input.len();
+            let mut tree_in_turn = tree(wide);
+            let stretch = tree_in_turn.side_by_side_stretch(16 * KIB);
+            assert_eq!(stretch, 16 * KIB);
+            let mut expected = Vec::new();
+            let mut out = super::Buffer::new(&allowance);
+            for pos in (0..input.len()).filter(|&pos| wanted(pos)) {
+                out.clear();
+                tree_in_turn
+                    .matches(
+                        &input,
+                        pos,
+                        len_limit(pos),
+                        max_distance(pos),
+                        cut,
+                        &mut out,
+                    )
+                    .unwrap();
+                expected.push(out.to_vec());
+            }
+            let links = tree_in_turn.links();
+            for (threads, shares) in [(1, 1), (2, 2), (2, 4), (8, 3), (8, 8), (4, 300)] {
+                crate::parallel::private_pool(threads).install(|| {
+                    let mut tree = tree(wide);
+                    let mut found = expected.iter();
+                    let mut at = 0;
+                    while at < input.len() {
+                        let positions = at..(at + stretch).min(input.len());
+                        at = positions.end;
+                        let marks: Vec<bool> = positions.clone().map(wanted).collect();
+                        let mut side = tree
+                            .matches_side_by_side(
+                                &input,
+                                positions.clone(),
+                                &marks,
+                                &len_limit,
+                                &max_distance,
+                                cut,
+                                shares,
+                            )
+                            .unwrap();
+                        for pos in positions.filter(|&pos| wanted(pos)) {
+                            assert_eq!(
+                                side.take(&input, pos),
+                                found.next().unwrap().as_slice(),
+                                "position {pos}, {shares} shares at {threads} threads"
+                            );
+                        }
+                    }
+                    assert!(found.next().is_none());
+                    assert!(
+                        tree.links() == links,
+                        "{shares} shares at {threads} threads build another tree"
+                    );
+                });
+            }
         }
     }
 
