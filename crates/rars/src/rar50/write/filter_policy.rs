@@ -207,6 +207,35 @@ pub(super) fn resolved_level(level: Option<u8>) -> u8 {
     level.unwrap_or(RAR50_DEFAULT_LEVEL)
 }
 
+/// The settings of `level`, 0 to 5: what the ladder does at that level.
+/// Level 0 stores; its settings are never the caller's.
+pub(super) fn ladder_settings(level: u8) -> Result<Rar50Settings> {
+    let method = compression_method_for_level(Some(level))?;
+    let cap = fitted_dictionary_cap(level);
+    let filter_search =
+        filter_policy_for_level(FilterPolicy::Auto, Some(level)) == FilterPolicy::Auto;
+    let encode = encode_options_for_level(Some(level), cap)?;
+    Ok(Rar50Settings::from_parts(
+        method,
+        cap,
+        filter_search,
+        encode,
+    ))
+}
+
+/// The settings a write compresses with: the caller's, else those of its
+/// level. Storing keeps the settings of level 0 whatever the caller set.
+pub(super) fn level_settings(options: WriterOptions) -> Result<Rar50Settings> {
+    let level = resolved_level(options.compression_level);
+    match options.rar50_settings {
+        Some(settings) if level != 0 => {
+            settings.validate(options.target)?;
+            Ok(settings)
+        }
+        _ => ladder_settings(level),
+    }
+}
+
 pub(super) fn encode_options_for_level(
     level: Option<u8>,
     dictionary_size: u64,
@@ -282,6 +311,7 @@ fn parse_effort_for_level(level: u8) -> (usize, usize) {
 ///
 /// Just one. The list stays for a setting that competes on something other than
 /// search depth.
+#[cfg(test)]
 pub(super) fn encode_option_candidates_for_level(
     level: Option<u8>,
     dictionary_size: u64,
@@ -339,8 +369,7 @@ fn fitted_dictionary_cap(level: u8) -> u64 {
 /// A window larger than the data cannot match anything extra, so a small member
 /// keeps a small window and stays as quick as it was. Sizes are the format's
 /// own: 128 KiB doubled.
-pub(super) fn fitted_dictionary_size(content: u64, level: u8) -> u64 {
-    let cap = fitted_dictionary_cap(level);
+pub(super) fn fitted_dictionary_size(content: u64, cap: u64) -> u64 {
     let mut size = DEFAULT_RAR50_DICTIONARY_SIZE;
     while size < cap && size <= content {
         size *= 2;
@@ -366,10 +395,10 @@ pub(super) fn dictionary_size_for_options(
     let size = match options.dictionary_size {
         Some(size) => size,
         None => {
-            let level = resolved_level(options.compression_level);
-            let mut fitted = fitted_dictionary_size(content, level);
+            let settings = level_settings(options)?;
+            let mut fitted = fitted_dictionary_size(content, settings.max_dictionary_size());
             while fitted > DEFAULT_RAR50_DICTIONARY_SIZE
-                && fitted_dictionary_workspace(level, fitted)? > memory_limit
+                && dictionary_workspace(&settings, fitted)? > memory_limit
             {
                 fitted /= 2;
             }
@@ -380,9 +409,14 @@ pub(super) fn dictionary_size_for_options(
     Ok(size)
 }
 
-/// Reserve for a full block job, including room for per-run filters.
+#[cfg(test)]
 pub(super) fn fitted_dictionary_workspace(level: u8, dictionary: u64) -> Result<u64> {
-    let options = encode_options_for_level(Some(level), dictionary)?;
+    dictionary_workspace(&ladder_settings(level)?, dictionary)
+}
+
+/// Reserve for a full block job, including room for per-run filters.
+fn dictionary_workspace(settings: &Rar50Settings, dictionary: u64) -> Result<u64> {
+    let options = settings.encode_options(dictionary)?;
     let code = if options.optimal_parse {
         super::streaming_lz_workspace(dictionary, crate::codec::rar50::MAX_LZ_BLOCK_SIZE, true)
     } else {

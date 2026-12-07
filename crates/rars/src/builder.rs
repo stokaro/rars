@@ -283,6 +283,7 @@ impl<'a> SingleOutput<'a> {
 pub struct Builder {
     format: ArchiveVersion,
     compression: Option<u8>,
+    rar50_settings: Option<crate::Rar50Settings>,
     store: bool,
     solid: bool,
     password: Option<Vec<u8>>,
@@ -318,6 +319,7 @@ impl Builder {
         Self {
             format,
             compression: None,
+            rar50_settings: None,
             store: false,
             solid: false,
             password: None,
@@ -351,6 +353,14 @@ impl Builder {
     /// Compression level, 0 to 5. `None` leaves the writer's default in place.
     pub fn compression_level(mut self, level: Option<u8>) -> Self {
         self.compression = level;
+        self
+    }
+
+    /// Compress a RAR 5 or RAR 7 archive with `settings` in place of the
+    /// compression level; see [`crate::Rar50Settings`]. Storing still
+    /// stores. Older formats refuse them.
+    pub fn rar50_settings(mut self, settings: crate::Rar50Settings) -> Self {
+        self.rar50_settings = Some(settings);
         self
     }
 
@@ -1912,6 +1922,13 @@ impl Builder {
     /// of what is being written.
     fn check_coding_options(&self) -> Result<()> {
         use crate::write_plan::WriterOption;
+        if self.rar50_settings.is_some()
+            && self.format.family() != crate::version::ArchiveFamily::Rar50Plus
+        {
+            return Err(Error::InvalidArgument(
+                "RAR 5 settings apply to RAR 5 and RAR 7 archives only",
+            ));
+        }
         let shape = self.plan_shape();
         let asked = [
             (WriterOption::DictionarySize, self.dictionary_size.is_some()),
@@ -2098,6 +2115,9 @@ impl Builder {
         }
         if let Some(level) = self.compression {
             options = options.with_compression_level(level);
+        }
+        if let Some(settings) = self.rar50_settings {
+            options = options.with_rar50_settings(settings);
         }
         if self.store {
             options = options.with_compression_level(0);
