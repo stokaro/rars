@@ -274,5 +274,6 @@ fn no_level_turns_on_a_fork_knob() {
         assert!(!settings.side_by_side(), "level {level}");
         assert!(!settings.side_by_side_runs(), "level {level}");
         assert!(!settings.seeded_pricing(), "level {level}");
+        assert_eq!(settings.screening(), None, "level {level}");
     }
 }

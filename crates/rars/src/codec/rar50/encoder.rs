@@ -590,6 +590,46 @@ pub struct EncodeOptions {
     /// Search a member coded in runs side by side (see
     /// [`EncodeOptions::for_runs`]).
     pub side_by_side_runs: bool,
+    /// What the writer measures with where it does not code with this parse:
+    /// the filter search and the probe that decides whether a member is
+    /// stored. `None` measures as rars's levels do.
+    pub screening: Option<Rar50Screening>,
+}
+
+/// What the RAR 5 writer measures with where it does not code with the
+/// member's own parse (`Rar50Settings::with_screening`).
+///
+/// Without it the writer takes these from its own levels: statistics up to
+/// level 3's candidates, a run's search capped at level 4's, and level 2's
+/// lazy parse for the probe. Settings that hold their own values do not
+/// change when the levels do.
+///
+/// Every field is public and the struct is exhaustive, so a caller names
+/// every value, and a value added later fails to compile instead of taking
+/// a default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rar50Screening {
+    /// The filter search judges a member's filters by byte statistics,
+    /// rather than by encoding samples, while the parse searches at most
+    /// this many match candidates.
+    pub statistics_up_to_candidates: usize,
+    /// A shortest-path parse's filter search over one run of a member too
+    /// large to search whole measures with no longer a nice match length
+    /// than this,
+    pub run_search_nice_match_length: usize,
+    /// no more parse passes than this,
+    pub run_search_parse_passes: usize,
+    /// and no more match candidates than this.
+    pub run_search_match_candidates: usize,
+    /// The probe that decides whether a member of 1 MiB or more is stored
+    /// codes its samples by a lazy parse over this many match candidates,
+    pub probe_match_candidates: usize,
+    /// with this lookahead,
+    pub probe_lazy_lookahead: usize,
+    /// this nice match length,
+    pub probe_nice_match_length: usize,
+    /// and this many parse passes.
+    pub probe_parse_passes: usize,
 }
 
 /// What a lazy parse over long chains sets differently from the shortest
@@ -626,7 +666,13 @@ impl EncodeOptions {
             whole_member_shortest_path: None,
             side_by_side: false,
             side_by_side_runs: false,
+            screening: None,
         }
+    }
+
+    pub const fn with_screening(mut self, screening: Option<Rar50Screening>) -> Self {
+        self.screening = screening;
+        self
     }
 
     pub const fn with_whole_member_shortest_path(mut self, path: Option<ShortestPath>) -> Self {

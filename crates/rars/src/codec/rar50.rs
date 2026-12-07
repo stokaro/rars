@@ -28,7 +28,8 @@ pub(crate) use encoder::adopted_trees;
 pub use encoder::{
     encode_compressed_block, encode_literal_only, encode_lz_member, encode_lz_member_with_history,
     encode_lz_member_with_history_and_options, encode_lz_member_with_options, encode_table_lengths,
-    encode_table_lengths_with_bit_count, EncodeOptions, ShortestPath, Unpack50Encoder,
+    encode_table_lengths_with_bit_count, EncodeOptions, Rar50Screening, ShortestPath,
+    Unpack50Encoder,
 };
 #[cfg(feature = "write")]
 pub(crate) use encoder::{
