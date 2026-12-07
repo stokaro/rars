@@ -572,11 +572,22 @@ pub struct EncodeOptions {
     /// optimal parse ignore it.
     pub long_chains: bool,
     /// With `long_chains`, parse a whole member longer than 2 KiB and no
-    /// longer than 4 MiB by shortest path instead, stopping a search at this
-    /// nice length, unless it is machine code of 128 KiB or less (see
+    /// longer than 4 MiB by shortest path instead, with these settings,
+    /// unless it is machine code of 128 KiB or less (see
     /// [`EncodeOptions::for_whole_member`]). `None` parses every member
     /// lazily.
-    pub whole_member_shortest_path: Option<usize>,
+    pub whole_member_shortest_path: Option<ShortestPath>,
+}
+
+/// What a lazy parse over long chains sets differently from the shortest
+/// path it stands in for ([`EncodeOptions::shortest_path`]), so that the
+/// shortest path is the one the level took before it parsed lazily.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortestPath {
+    /// Where a search stops.
+    pub nice_match_length: usize,
+    /// The lookahead of the lazy parse that screens filters for it.
+    pub lazy_lookahead: usize,
 }
 
 impl EncodeOptions {
@@ -596,19 +607,20 @@ impl EncodeOptions {
         }
     }
 
-    pub const fn with_whole_member_shortest_path(mut self, nice: Option<usize>) -> Self {
-        self.whole_member_shortest_path = nice;
+    pub const fn with_whole_member_shortest_path(mut self, path: Option<ShortestPath>) -> Self {
+        self.whole_member_shortest_path = path;
         self
     }
 
     /// The shortest-path parse [`Self::whole_member_shortest_path`] names, or
     /// `None` when this lazy parse names none.
     pub(crate) fn shortest_path(self) -> Option<Self> {
-        let nice = self.whole_member_shortest_path?;
+        let path = self.whole_member_shortest_path?;
         (self.long_chains && !self.optimal_parse && !self.parses_greedily()).then(|| {
             self.with_optimal_parse(true)
                 .with_long_chains(false)
-                .with_nice_match_length(nice)
+                .with_nice_match_length(path.nice_match_length)
+                .with_lazy_lookahead(path.lazy_lookahead)
                 .with_whole_member_shortest_path(None)
         })
     }

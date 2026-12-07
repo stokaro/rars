@@ -220,8 +220,8 @@ fn a_lazy_parse_over_long_chains_reads_back() {
         read_back(bytes);
     }
     // Most members from 2 KiB to 4 MiB by shortest path instead.
-    let whole = long.with_whole_member_shortest_path(Some(32));
-    assert_eq!(whole.whole_member_shortest_path(), Some(32));
+    let whole = long.with_whole_member_shortest_path(Some((32, 2)));
+    assert_eq!(whole.whole_member_shortest_path(), Some((32, 2)));
     for solid in [false, true] {
         read_back(with_settings(ArchiveVersion::Rar50, solid, whole));
     }

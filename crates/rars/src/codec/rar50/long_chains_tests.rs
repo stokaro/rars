@@ -534,9 +534,14 @@ fn level_three(window: usize) -> (EncodeOptions, EncodeOptions, EncodeOptions) {
     let shortest = lazy
         .with_optimal_parse(true)
         .with_long_chains(false)
-        .with_nice_match_length(32);
+        .with_nice_match_length(32)
+        .with_lazy_lookahead(2);
+    let path = super::ShortestPath {
+        nice_match_length: 32,
+        lazy_lookahead: 2,
+    };
     (
-        lazy.with_whole_member_shortest_path(Some(32)),
+        lazy.with_whole_member_shortest_path(Some(path)),
         lazy,
         shortest,
     )
