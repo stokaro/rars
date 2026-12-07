@@ -17,6 +17,10 @@ type Rar50MatchFinder = match_finder::MatchFinder<4>;
 
 type Rar50TreeMatchFinder = match_finder::TreeMatchFinder;
 
+#[path = "long_chains.rs"]
+mod long_chains;
+use long_chains::LazyFinder;
+
 #[cfg(test)]
 fn test_match_finder(window: usize) -> Rar50MatchFinder {
     Rar50MatchFinder::with_allowance(window, &Allowance::default())
@@ -539,6 +543,13 @@ pub struct EncodeOptions {
     /// The search is quicker and finds fewer of the rarer matches. Hash
     /// chains ignore it.
     pub tree_impatience: u8,
+    /// Let the lazy parse walk chains keyed on twelve bytes beside the
+    /// four-byte ones, up to `max_match_candidates` of them, and choose
+    /// between literals and matches by what each is expected to cost in its
+    /// block. The long chains reach the long matches of text in a few
+    /// candidates where the four-byte ones need many. Greedy parsing and the
+    /// optimal parse ignore it.
+    pub long_chains: bool,
 }
 
 impl EncodeOptions {
@@ -553,7 +564,13 @@ impl EncodeOptions {
             parse_passes: OPTIMAL_PARSE_PASSES,
             greedy: false,
             tree_impatience: 0,
+            long_chains: false,
         }
+    }
+
+    pub const fn with_long_chains(mut self, enabled: bool) -> Self {
+        self.long_chains = enabled;
+        self
     }
 
     pub const fn with_greedy(mut self, enabled: bool) -> Self {
@@ -2120,7 +2137,7 @@ pub(crate) fn lazy_parse_workspace(options: EncodeOptions, window: usize, block:
     let tokens = block.max(4).next_power_of_two() as u64 * size_of::<PackedToken>() as u64;
     let tables = huffman_workspace();
     let payload = unfiltered_payload_bytes(options, block as u64);
-    Rar50MatchFinder::bytes_for_window(finder)
+    LazyFinder::bytes_for_window(finder, options)
         .saturating_add(tables)
         .saturating_add(
             tokens
@@ -2199,6 +2216,20 @@ fn member_finder_with_allowance(
     start: usize,
     options: EncodeOptions,
     allowance: &Allowance,
+) -> Result<LazyFinder> {
+    let mut finder =
+        LazyFinder::with_allowance(finder_window(options, combined.len()), options, allowance)?;
+    finder.insert_run(combined, 0..start.min(combined.len().saturating_sub(3)));
+    Ok(finder)
+}
+
+/// [`member_finder_with_allowance`]'s four-byte chains alone, for the
+/// optimal parse's collector.
+fn member_chains_with_allowance(
+    combined: &[u8],
+    start: usize,
+    options: EncodeOptions,
+    allowance: &Allowance,
 ) -> Result<Rar50MatchFinder> {
     let mut finder =
         Rar50MatchFinder::with_allowance(finder_window(options, combined.len()), allowance)?;
@@ -2213,13 +2244,13 @@ fn seeded_finder(
     block: std::ops::Range<usize>,
     options: EncodeOptions,
     allowance: &Allowance,
-) -> Result<Rar50MatchFinder> {
+) -> Result<LazyFinder> {
     // Sized to what this block can actually reach, not to the maximum distance,
     // so the first blocks of a member do not clear a window the data is not yet
     // long enough to fill.
     let behind = block.start.min(options.max_match_distance);
     let mut finder =
-        Rar50MatchFinder::with_allowance(behind + (block.end - block.start), allowance)?;
+        LazyFinder::with_allowance(behind + (block.end - block.start), options, allowance)?;
     for pos in block.start - behind..block.start {
         finder.insert(combined, pos);
     }
@@ -2231,7 +2262,7 @@ enum MemberSearch<'a> {
     /// Nothing shared: the block builds what it needs and drops it.
     Fresh,
     /// The member's chain finder, which the lazy path feeds block by block.
-    Lazy(&'a mut Rar50MatchFinder),
+    Lazy(&'a mut LazyFinder),
     /// The member's match collector, which the optimal parse feeds block by
     /// block.
     Optimal(&'a mut OptimalCollector),
@@ -2510,7 +2541,7 @@ fn collector_at(
 // not worth a box.
 #[allow(clippy::large_enum_variant)]
 enum SharedMemberSearch {
-    Lazy(Rar50MatchFinder),
+    Lazy(LazyFinder),
     Optimal(OptimalCollector),
 }
 
@@ -2595,7 +2626,7 @@ fn packed_collector_preserves_frontiers_across_committed_interiors_and_blocks() 
     assert!(matches!(&packed.finder, CollectorFinder::Packed(_)));
     let mut ordinary = OptimalCollector {
         finder: CollectorFinder::Chains(
-            member_finder_with_allowance(&input, start, options, &allowance).unwrap(),
+            member_chains_with_allowance(&input, start, options, &allowance).unwrap(),
         ),
         noise: NoiseScan::with_cells(start),
         journal: None,
@@ -2992,7 +3023,7 @@ impl OptimalCollector {
         }
 
         Ok(Self {
-            finder: CollectorFinder::Chains(member_finder_with_allowance(
+            finder: CollectorFinder::Chains(member_chains_with_allowance(
                 combined, start, options, allowance,
             )?),
             noise: NoiseScan::with_cells(start),
@@ -5226,6 +5257,17 @@ fn lazy_tokens<T: From<EncodeToken>>(
         return greedy_tokens(
             combined,
             block,
+            &mut finder.short,
+            options,
+            distance_size,
+            progress,
+            allowance,
+        );
+    }
+    if options.long_chains {
+        return long_chains::long_chain_tokens(
+            combined,
+            block,
             finder,
             options,
             distance_size,
@@ -5248,7 +5290,7 @@ fn lazy_tokens<T: From<EncodeToken>>(
                 combined,
                 pos,
                 end,
-                finder,
+                &finder.short,
                 options,
                 &state,
                 distance_size,
@@ -5260,7 +5302,7 @@ fn lazy_tokens<T: From<EncodeToken>>(
                 combined,
                 pos,
                 end,
-                finder,
+                &finder.short,
                 options,
                 &state,
                 distance_size,
