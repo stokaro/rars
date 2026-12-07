@@ -19,7 +19,7 @@ type Rar50TreeMatchFinder = match_finder::TreeMatchFinder;
 
 #[path = "long_chains.rs"]
 mod long_chains;
-use long_chains::LazyFinder;
+use long_chains::{LazyFinder, ShortSearch};
 
 #[cfg(test)]
 fn test_match_finder(window: usize) -> Rar50MatchFinder {
@@ -2483,8 +2483,12 @@ fn member_finder_with_allowance(
     options: EncodeOptions,
     allowance: &Allowance,
 ) -> Result<LazyFinder> {
-    let mut finder =
-        LazyFinder::with_allowance(finder_window(options, combined.len()), options, allowance)?;
+    let mut finder = LazyFinder::for_input(
+        combined,
+        finder_window(options, combined.len()),
+        options,
+        allowance,
+    )?;
     finder.insert_run(combined, 0..start.min(combined.len().saturating_sub(3)));
     Ok(finder)
 }
@@ -2515,8 +2519,12 @@ fn seeded_finder(
     // so the first blocks of a member do not clear a window the data is not yet
     // long enough to fill.
     let behind = block.start.min(options.max_match_distance);
-    let mut finder =
-        LazyFinder::with_allowance(behind + (block.end - block.start), options, allowance)?;
+    let mut finder = LazyFinder::for_input(
+        combined,
+        behind + (block.end - block.start),
+        options,
+        allowance,
+    )?;
     for pos in block.start - behind..block.start {
         finder.insert(combined, pos);
     }
@@ -6022,25 +6030,27 @@ fn lazy_tokens<T: From<EncodeToken>>(
     search: MemberSearch<'_>,
     options: EncodeOptions,
     distance_size: usize,
-    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
+    progress: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<T>> {
-    let start = block.start;
-    let end = block.end;
-
     let mut own;
     let finder = match search {
         MemberSearch::Lazy(finder) => finder,
         _ => {
-            own = seeded_finder(combined, start..end, options, allowance)?;
+            own = seeded_finder(combined, block.clone(), options, allowance)?;
             &mut own
         }
     };
     if options.parses_greedily() {
+        let ShortSearch::Chains(chains) = &mut finder.short else {
+            return Err(Error::InvalidData(
+                "the greedy parse searches chains, not rows",
+            ));
+        };
         return greedy_tokens(
             combined,
             block,
-            &mut finder.short,
+            chains,
             options,
             distance_size,
             progress,
@@ -6058,6 +6068,40 @@ fn lazy_tokens<T: From<EncodeToken>>(
             allowance,
         );
     }
+    match &mut finder.short {
+        ShortSearch::Chains(chains) => lazy_parse_tokens(
+            combined,
+            block,
+            chains,
+            options,
+            distance_size,
+            progress,
+            allowance,
+        ),
+        ShortSearch::Rows(rows) => lazy_parse_tokens(
+            combined,
+            block,
+            rows,
+            options,
+            distance_size,
+            progress,
+            allowance,
+        ),
+    }
+}
+
+/// The lazy parse over four-byte candidates alone.
+fn lazy_parse_tokens<T: From<EncodeToken>, S: ShortCandidates>(
+    combined: &[u8],
+    block: Range<usize>,
+    finder: &mut S,
+    options: EncodeOptions,
+    distance_size: usize,
+    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
+    allowance: &Allowance,
+) -> Result<Buffer<T>> {
+    let start = block.start;
+    let end = block.end;
     let mut tokens = Buffer::new(allowance);
     let mut pos = start;
     let mut state = EncoderMatchState::default();
@@ -6073,7 +6117,7 @@ fn lazy_tokens<T: From<EncodeToken>>(
                 combined,
                 pos,
                 end,
-                &finder.short,
+                &*finder,
                 options,
                 &state,
                 distance_size,
@@ -6085,7 +6129,7 @@ fn lazy_tokens<T: From<EncodeToken>>(
                 combined,
                 pos,
                 end,
-                &finder.short,
+                &*finder,
                 options,
                 &state,
                 distance_size,
@@ -6350,11 +6394,11 @@ mod convergence_tests;
 /// match found one byte ahead (when computed) so the caller can reuse it for
 /// the next position instead of searching again.
 #[allow(clippy::too_many_arguments)]
-fn lazy_match_decision(
+fn lazy_match_decision<S: ShortCandidates>(
     input: &[u8],
     pos: usize,
     end: usize,
-    finder: &Rar50MatchFinder,
+    finder: &S,
     options: EncodeOptions,
     state: &EncoderMatchState,
     distance_size: usize,
@@ -6371,11 +6415,11 @@ fn lazy_match_decision(
 }
 
 #[cfg(test)]
-fn best_match(
+fn best_match<S: ShortCandidates>(
     input: &[u8],
     pos: usize,
     end: usize,
-    finder: &Rar50MatchFinder,
+    finder: &S,
     options: EncodeOptions,
     state: &EncoderMatchState,
     distance_size: usize,
@@ -6384,13 +6428,13 @@ fn best_match(
 }
 
 /// The best match at `pos`, from the remembered distances and, when `chain`
-/// is set, the hash chain.
+/// is set, the four-byte candidates.
 #[allow(clippy::too_many_arguments)]
-fn best_match_with(
+fn best_match_with<S: ShortCandidates>(
     input: &[u8],
     pos: usize,
     end: usize,
-    finder: &Rar50MatchFinder,
+    finder: &S,
     options: EncodeOptions,
     state: &EncoderMatchState,
     distance_size: usize,
@@ -6403,7 +6447,6 @@ fn best_match_with(
     }
     let mut best = None;
 
-    let mut checked = 0usize;
     for distance in state.reps {
         // Remembered matches were admitted under this same distance limit at
         // an earlier position, so only unfilled repeat slots need skipping.
@@ -6420,32 +6463,109 @@ fn best_match_with(
     }
 
     if chain {
-        let mut candidate = finder.first(input, pos);
+        let search = CandidateSearch {
+            input,
+            pos,
+            max_distance,
+            max_length,
+            nice: options.nice(),
+            candidates: options.max_match_candidates,
+            state,
+            distance_size,
+        };
+        finder.offer_candidates(&search, &mut best);
+    }
+    best
+}
+
+/// What a lazy parse's search at one position offers its candidates under.
+struct CandidateSearch<'a> {
+    input: &'a [u8],
+    pos: usize,
+    max_distance: usize,
+    max_length: usize,
+    nice: usize,
+    candidates: usize,
+    state: &'a EncoderMatchState,
+    distance_size: usize,
+}
+
+impl CandidateSearch<'_> {
+    /// Offers the candidate `distance` back, and reports whether the search
+    /// is done: its best match is as long as it may be, or nice.
+    #[inline(always)]
+    fn offer(&self, best: &mut Option<MatchCandidate>, distance: usize) -> bool {
+        let (input, pos) = (self.input, self.pos);
+        // A candidate can only improve on the current best when it matches at
+        // least one byte past the best length, so probe that byte first.
+        let best_length = best.map_or(0, |best: MatchCandidate| best.length);
+        if best_length == 0 || input[pos - distance + best_length] == input[pos + best_length] {
+            let length = match_length(input, pos, distance, self.max_length);
+            consider_match_candidate(best, self.state, self.distance_size, length, distance);
+        }
+        best.is_some_and(|best| best.length == self.max_length || best.length >= self.nice)
+    }
+}
+
+/// The four-byte candidates a lazy parse walks.
+trait ShortCandidates {
+    fn insert(&mut self, input: &[u8], pos: usize);
+
+    /// Offers the first `search.candidates` candidates within reach,
+    /// nearest first, until one makes the search done.
+    fn offer_candidates(&self, search: &CandidateSearch<'_>, best: &mut Option<MatchCandidate>);
+}
+
+impl ShortCandidates for Rar50MatchFinder {
+    #[inline(always)]
+    fn insert(&mut self, input: &[u8], pos: usize) {
+        Rar50MatchFinder::insert(self, input, pos);
+    }
+
+    #[inline(always)]
+    fn offer_candidates(&self, search: &CandidateSearch<'_>, best: &mut Option<MatchCandidate>) {
+        let mut checked = 0usize;
+        let mut candidate = self.first(search.input, search.pos);
         while candidate != match_finder::NO_POSITION {
-            let distance = pos - candidate;
-            if distance > max_distance {
+            let distance = search.pos - candidate;
+            if distance > search.max_distance {
                 break;
             }
             checked += 1;
-            // A candidate can only improve on the current best when it matches at
-            // least one byte past the best length, so probe that byte first.
-            let best_length = best.map_or(0, |best: MatchCandidate| best.length);
-            if best_length == 0 || input[candidate + best_length] == input[pos + best_length] {
-                let length = match_length(input, pos, distance, max_length);
-                consider_match_candidate(&mut best, state, distance_size, length, distance);
-            }
-            if let Some(best) = best {
-                if best.length == max_length || best.length >= options.nice() {
-                    break;
-                }
-            }
-            if checked >= options.max_match_candidates {
+            if search.offer(best, distance) || checked >= search.candidates {
                 break;
             }
-            candidate = finder.previous(candidate);
+            candidate = self.previous(candidate);
         }
     }
-    best
+}
+
+impl ShortCandidates for match_finder::MatchRows {
+    #[inline(always)]
+    fn insert(&mut self, input: &[u8], pos: usize) {
+        match_finder::MatchRows::insert(self, input, pos);
+    }
+
+    /// Takes the row's positions in the chain's order. One whose tag bits
+    /// differ shares no four bytes, so it counts against the candidates
+    /// without being compared, as a collision in the chain does.
+    #[inline(always)]
+    fn offer_candidates(&self, search: &CandidateSearch<'_>, best: &mut Option<MatchCandidate>) {
+        debug_assert!(search.candidates <= match_finder::ROW_POSITIONS);
+        let row = self.row(search.input, search.pos);
+        for index in 0..search.candidates.min(match_finder::ROW_POSITIONS) {
+            let Some(candidate) = row.position(index) else {
+                break;
+            };
+            let distance = search.pos - candidate;
+            if distance > search.max_distance {
+                break;
+            }
+            if row.may_match(index) && search.offer(best, distance) {
+                break;
+            }
+        }
+    }
 }
 
 fn match_length(input: &[u8], pos: usize, distance: usize, max_length: usize) -> usize {
