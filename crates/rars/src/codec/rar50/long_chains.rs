@@ -66,17 +66,44 @@ const MISS_SHIFT: u32 = 7;
 /// [`EncodeOptions::long_chains`] chains keyed on [`LONG_KEY`] bytes beside
 /// them.
 pub(super) struct LazyFinder {
-    pub(super) short: Rar50MatchFinder,
+    pub(super) short: ShortSearch,
     long: Option<LongChains>,
 }
 
+/// The four-byte search of a [`LazyFinder`].
+pub(super) enum ShortSearch {
+    Chains(Rar50MatchFinder),
+    /// Rows of each chain's newest positions, for the lazy parse over four-byte
+    /// chains alone, where they find what the chains find and cost no more
+    /// (see [`LazyFinder::for_input`]).
+    Rows(match_finder::MatchRows),
+}
+
 impl LazyFinder {
+    /// A finder over `window` positions of `input`, whose short search is
+    /// rows where they serve the parse `options` choose: the lazy parse over
+    /// four-byte chains alone, walking no more candidates than a row holds.
+    pub(super) fn for_input(
+        input: &[u8],
+        window: usize,
+        options: EncodeOptions,
+        allowance: &Allowance,
+    ) -> Result<Self> {
+        if walks_rows(options) && match_finder::MatchRows::fit(window, input.len()) {
+            return Ok(Self {
+                short: ShortSearch::Rows(match_finder::MatchRows::with_allowance(allowance)?),
+                long: None,
+            });
+        }
+        Self::with_allowance(window, options, allowance)
+    }
+
     pub(super) fn with_allowance(
         window: usize,
         options: EncodeOptions,
         allowance: &Allowance,
     ) -> Result<Self> {
-        let short = Rar50MatchFinder::with_allowance(window, allowance)?;
+        let short = ShortSearch::Chains(Rar50MatchFinder::with_allowance(window, allowance)?);
         let long = if options.long_chains {
             Some(LongChains::with_hash_bits(
                 window,
@@ -89,7 +116,8 @@ impl LazyFinder {
         Ok(Self { short, long })
     }
 
-    /// What [`Self::with_allowance`] allocates.
+    /// What [`Self::with_allowance`] allocates, and at least what
+    /// [`Self::for_input`] does.
     pub(super) fn bytes_for_window(window: usize, options: EncodeOptions) -> u64 {
         let long = if options.long_chains {
             LongChains::bytes_with_hash_bits(window, long_hash_bits(options))
@@ -101,7 +129,10 @@ impl LazyFinder {
 
     #[inline]
     pub(super) fn insert(&mut self, input: &[u8], pos: usize) {
-        self.short.insert(input, pos);
+        match &mut self.short {
+            ShortSearch::Chains(short) => short.insert(input, pos),
+            ShortSearch::Rows(rows) => rows.insert(input, pos),
+        }
         if let Some(long) = &mut self.long {
             long.insert(input, pos);
         }
@@ -110,7 +141,10 @@ impl LazyFinder {
     /// Inserts `positions` in order, each with four bytes readable at it.
     /// The long chains take only those with [`LONG_KEY`] bytes readable.
     pub(super) fn insert_run(&mut self, input: &[u8], positions: Range<usize>) {
-        self.short.insert_run(input, positions.clone());
+        match &mut self.short {
+            ShortSearch::Chains(short) => short.insert_run(input, positions.clone()),
+            ShortSearch::Rows(rows) => rows.insert_run(input, positions.clone()),
+        }
         if let Some(long) = &mut self.long {
             for pos in positions {
                 long.insert(input, pos);
@@ -120,8 +154,21 @@ impl LazyFinder {
 
     #[cfg(test)]
     pub(super) fn allowance(&self) -> Allowance {
-        self.short.allowance()
+        match &self.short {
+            ShortSearch::Chains(short) => short.allowance(),
+            ShortSearch::Rows(rows) => rows.allowance(),
+        }
     }
+}
+
+/// Whether a lazy parse with `options` walks four-byte chains alone, and no
+/// more of their candidates than a row holds.
+fn walks_rows(options: EncodeOptions) -> bool {
+    options.lazy_matching
+        && !options.optimal_parse
+        && !options.parses_greedily()
+        && !options.long_chains
+        && options.max_match_candidates <= match_finder::ROW_POSITIONS
 }
 
 /// Prices in sixteenths of a bit.
@@ -435,7 +482,7 @@ impl Search<'_> {
     /// `chains` only the repeated distances are tried.
     fn best(
         &self,
-        finder: &LazyFinder,
+        finder: &LongChainFinder<'_>,
         pos: usize,
         state: &EncoderMatchState,
         prices: &Prices,
@@ -470,7 +517,7 @@ impl Search<'_> {
         // The short chains first. Where none of their recent candidates
         // shares four bytes, a longer match is too rare to look for.
         let mut shares_four = false;
-        let short = &finder.short;
+        let short = &*finder.short;
         let mut candidate = short.first(input, pos);
         // A lookahead may have put this position in already.
         while candidate != match_finder::NO_POSITION && candidate >= pos {
@@ -498,7 +545,7 @@ impl Search<'_> {
             }
             candidate = short.previous(candidate);
         }
-        let Some(long) = &finder.long else {
+        let Some(long) = finder.long.as_deref() else {
             return best;
         };
         if !shares_four || max_length < LONG_KEY {
@@ -546,9 +593,26 @@ fn literal_step(misses: usize, deferred: bool, left: usize) -> (usize, usize) {
     (1 + (misses >> MISS_SHIFT).min(left - 1), misses)
 }
 
+/// The chains of a [`LazyFinder`] the long-chain parse walks, taken out of it
+/// once rather than told apart at every position.
+struct LongChainFinder<'a> {
+    short: &'a mut Rar50MatchFinder,
+    long: Option<&'a mut LongChains>,
+}
+
+impl LongChainFinder<'_> {
+    #[inline]
+    fn insert(&mut self, input: &[u8], pos: usize) {
+        self.short.insert(input, pos);
+        if let Some(long) = &mut self.long {
+            long.insert(input, pos);
+        }
+    }
+}
+
 /// Puts every position from `*inserted` up to `to` into the chains.
 #[inline]
-fn insert_to(finder: &mut LazyFinder, input: &[u8], inserted: &mut usize, to: usize) {
+fn insert_to(finder: &mut LongChainFinder<'_>, input: &[u8], inserted: &mut usize, to: usize) {
     while *inserted < to {
         finder.insert(input, *inserted);
         *inserted += 1;
@@ -571,6 +635,19 @@ pub(super) fn long_chain_tokens<T: From<EncodeToken>>(
     mut progress: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<T>> {
+    let LazyFinder {
+        short: ShortSearch::Chains(short),
+        long,
+    } = finder
+    else {
+        return Err(Error::InvalidData(
+            "the long-chain parse searches chains, not rows",
+        ));
+    };
+    let finder = &mut LongChainFinder {
+        short,
+        long: long.as_mut(),
+    };
     let (start, end) = (block.start, block.end);
     let mut tokens = Buffer::new(allowance);
     let mut prices = Prices::new(&input[start..end]);
