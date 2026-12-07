@@ -262,3 +262,17 @@ fn seeded_pricing_reads_back() {
         read_back(bytes);
     }
 }
+
+/// The mechanisms this fork adds are knobs no level of the ladder turns
+/// on, so the ladder writes what upstream's writes.
+#[test]
+fn no_level_turns_on_a_fork_knob() {
+    for level in 1..=5 {
+        let settings = Rar50Settings::for_level(level).unwrap();
+        assert!(!settings.long_chains(), "level {level}");
+        assert_eq!(settings.whole_member_shortest_path(), None, "level {level}");
+        assert!(!settings.side_by_side(), "level {level}");
+        assert!(!settings.side_by_side_runs(), "level {level}");
+        assert!(!settings.seeded_pricing(), "level {level}");
+    }
+}
