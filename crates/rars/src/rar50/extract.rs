@@ -2848,6 +2848,7 @@ mod tests {
             compression_level: None,
             dictionary_size: None,
             tuning: crate::CompressionTuning::RarLike,
+            rar50_settings: None,
         })
         .entries(
             [entry(b"filtered.bin", &data)
@@ -2882,6 +2883,7 @@ mod tests {
                 compression_level: None,
                 dictionary_size: None,
                 tuning: crate::CompressionTuning::RarLike,
+                rar50_settings: None,
             })
             .entries(
                 [entry(b"filtered.bin", &data)

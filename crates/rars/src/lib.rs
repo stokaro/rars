@@ -194,6 +194,8 @@ pub use output_staging::OverwritePolicy;
 #[cfg(any(feature = "write", feature = "recovery"))]
 pub use progress::{WriteOperation, WriteProgress, WriteProgressEvent};
 pub use rar15_40::SkippedBlock;
+#[cfg(feature = "write")]
+pub use rar50::Rar50Settings;
 pub use reader_scratch::Rar50Scratch;
 use std::io::{Read, Write};
 use std::path::Path;

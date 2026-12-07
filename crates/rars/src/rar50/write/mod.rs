@@ -24,13 +24,16 @@ mod layout;
 #[cfg(test)]
 mod mixed_stored_tests;
 mod plan;
+mod settings;
+pub use settings::Rar50Settings;
 #[cfg(test)]
 mod volume_body_tests;
 #[cfg(test)]
+use filter_policy::encode_option_candidates_for_level;
+#[cfg(test)]
 use filter_policy::encode_options_for_level;
 use filter_policy::{
-    compression_method_for_level, dictionary_size_for_options, encode_option_candidates_for_level,
-    filter_policy_for_level, filter_policy_walk_bytes, rar50_algorithm_version,
+    dictionary_size_for_options, filter_policy_walk_bytes, level_settings, rar50_algorithm_version,
 };
 pub(super) use headers::end_header_specific;
 
@@ -44,6 +47,9 @@ pub struct WriterOptions {
     pub compression_level: Option<u8>,
     pub dictionary_size: Option<u64>,
     pub tuning: crate::CompressionTuning,
+    /// What to compress with in place of the level and tuning; see
+    /// [`Rar50Settings`].
+    pub rar50_settings: Option<Rar50Settings>,
 }
 
 impl WriterOptions {
@@ -54,6 +60,7 @@ impl WriterOptions {
             compression_level: None,
             dictionary_size: None,
             tuning: crate::CompressionTuning::RarLike,
+            rar50_settings: None,
         }
     }
 
@@ -65,6 +72,13 @@ impl WriterOptions {
 
     pub const fn with_compression_level(mut self, level: u8) -> Self {
         self.compression_level = Some(level);
+        self
+    }
+
+    /// Compress with `settings` in place of the level and tuning. Level 0
+    /// still stores.
+    pub const fn with_rar50_settings(mut self, settings: Rar50Settings) -> Self {
+        self.rar50_settings = Some(settings);
         self
     }
 
@@ -82,6 +96,7 @@ impl Default for WriterOptions {
             compression_level: None,
             dictionary_size: None,
             tuning: crate::CompressionTuning::RarLike,
+            rar50_settings: None,
         }
     }
 }
@@ -708,21 +723,18 @@ fn compression_plan(
     content: u64,
     memory_limit: u64,
 ) -> Result<compress::CompressPlan> {
-    let method = compression_method_for_level(options.compression_level)?;
-    let filter_policy = filter_policy_for_level(filter_policy, options.compression_level);
+    let settings = level_settings(options)?;
+    let method = settings.method();
+    let filter_policy = match filter_policy {
+        FilterPolicy::Auto if !settings.filter_search() => FilterPolicy::None,
+        policy => policy,
+    };
     // A stored member has no window to reach across, and the size still lands in
     // its header, so fitting one to the data would only inflate what the header
     // claims.
     let reach = if method == 0 { 0 } else { content };
     let dictionary_size = dictionary_size_for_options(options, reach, memory_limit)?;
-    let candidates = encode_option_candidates_for_level(
-        options.compression_level,
-        options.tuning,
-        dictionary_size,
-    )?;
-    let encode_options = *candidates.first().ok_or(Error::WriterFailure(
-        "RAR 5 compression level has no encoder options",
-    ))?;
+    let encode_options = settings.encode_options(dictionary_size)?;
     Ok(compress::CompressPlan {
         algorithm_version: rar50_algorithm_version(options, dictionary_size)?,
         encode_options,
@@ -731,7 +743,7 @@ fn compression_plan(
         solid: options.features.solid,
         method,
         filter_policy,
-        candidates: candidates.to_vec(),
+        candidates: vec![encode_options],
         blake2sp: options.features.blake2sp,
     })
 }
@@ -1144,6 +1156,7 @@ fn validate_plan(options: WriterOptions, shape: PlanShape, explicit_filter: bool
     }
     crate::write_plan::validate_features(options.target, options.features, shape)?;
     crate::write_plan::validate_compression_level(options.target, options.compression_level)?;
+    let _ = level_settings(options)?;
     let _ = dictionary_size_for_options(options, 0, u64::MAX)?;
     // Solid members share one dictionary and are coded as one chain. The chain
     // chooses filters for each run of each member, where the member lies, and
