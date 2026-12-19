@@ -30,7 +30,7 @@ def slow_unit_tests():
     checks on master, and on pull requests labelled `full-tests`.
     """
     text = (ROOT / ".config/nextest.toml").read_text()
-    return re.findall(r"binary_id\(rars\) & test\(=([^)]+)\)", text)
+    return re.findall(r"binary_id\(arcforge-rars\) & test\(=([^)]+)\)", text)
 
 
 def main():
@@ -71,7 +71,7 @@ def main():
     for features in combinations:
         name = "-".join(features) or "none"
         flags = ["--features", ",".join(features)] if features else []
-        selection = ["--locked", "-p", "rars", "--lib", "--no-default-features", *flags]
+        selection = ["--locked", "-p", "arcforge-rars", "--lib", "--no-default-features", *flags]
         # No features, and every set with all but one, cover each pair of
         # features in all four on/off states; Rust checks runs all of them.
         # The test profile lints the unit-test target of this subset.

@@ -33,6 +33,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcforge-rars"
+version = "0.13.4+arcforge"
+dependencies = [
+ "aes",
+ "aho-corasick",
+ "blake2s_simd",
+ "chardetng",
+ "chrono",
+ "crc32fast",
+ "encoding_rs",
+ "getrandom",
+ "hmac",
+ "libc",
+ "memchr",
+ "memmap2",
+ "rayon",
+ "rustix",
+ "sha1",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -452,33 +475,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
-name = "rars"
-version = "0.13.4+arcforge"
-dependencies = [
- "aes",
- "aho-corasick",
- "blake2s_simd",
- "chardetng",
- "chrono",
- "crc32fast",
- "encoding_rs",
- "getrandom",
- "hmac",
- "libc",
- "memchr",
- "memmap2",
- "rayon",
- "rustix",
- "sha1",
- "sha2",
- "zeroize",
-]
-
-[[package]]
 name = "rars-reader-consumer"
 version = "0.0.0"
 dependencies = [
- "rars",
+ "arcforge-rars",
 ]
 
 [[package]]

@@ -67,6 +67,6 @@ jobs:
       # profile optimises rars and the crypto crates, which the tests spend
       # their time in.
       - name: Library tests
-        run: cargo test -p rars --all-features --locked --profile fast-test
+        run: cargo test -p arcforge-rars --all-features --locked --profile fast-test
       - name: Library documentation tests
-        run: cargo test -p rars --all-features --locked --doc
+        run: cargo test -p arcforge-rars --all-features --locked --doc
