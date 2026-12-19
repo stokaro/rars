@@ -17,7 +17,7 @@ encryption = ["rars/encryption"]
 cjk-names = ["rars/cjk-names"]
 
 [dependencies]
-rars = { path = "../rars", default-features = false }
+rars = { package = "arcforge-rars", path = "../rars", default-features = false }
 
 # Criterion pulls in alloca, which builds C; the benches only target hosts with
 # 64-bit atomics, so targets without them skip it and need no C cross-compiler.
