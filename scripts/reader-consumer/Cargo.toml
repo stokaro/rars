@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
-rars = { path = "../../crates/rars", default-features = false }
+rars = { package = "arcforge-rars", path = "../../crates/rars", default-features = false }
 
 [features]
 full = ["rars/default"]
