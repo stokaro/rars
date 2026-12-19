@@ -82,7 +82,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
-          printf '[profile.dev.package.rars]\nopt-level = 1\n[profile.dev.package.rars-cli]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+          printf '[profile.dev.package.arcforge-rars]\nopt-level = 1\n[profile.dev.package.rars-cli]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
 
       # The workspace includes PyO3 tests that embed Python.
       - uses: actions/setup-python@v7
@@ -271,7 +271,7 @@ jobs:
       # The only aarch64 runner, so the only one that runs the NEON BLAKE2s kernel.
       - name: Test BLAKE2sp on NEON
         if: runner.arch == 'ARM64'
-        run: cargo test -p rars --lib --locked --no-default-features blake2s
+        run: cargo test -p arcforge-rars --lib --locked --no-default-features blake2s
 
   reader-features:
     name: Independent reader feature matrix
@@ -319,7 +319,7 @@ jobs:
           cargo check --locked --manifest-path scripts/reader-consumer/Cargo.toml --target '${{ matrix.target }}'
           cargo check --locked --manifest-path scripts/reader-consumer/Cargo.toml --target '${{ matrix.target }}' --features encryption
       - name: Check full library
-        run: cargo check -p rars --lib --locked --target '${{ matrix.target }}'
+        run: cargo check -p arcforge-rars --lib --locked --target '${{ matrix.target }}'
 
   portable-atomics:
     name: Library and CLI without 64-bit atomics
@@ -339,7 +339,7 @@ jobs:
       # fallback, without needing an emulator to run them. Benches are left
       # out: criterion is only a dev-dependency where 64-bit atomics exist.
       - name: Check library, CLI and tests
-        run: cargo check -p rars -p rars-cli --lib --bins --tests --locked --target powerpc-unknown-linux-gnu
+        run: cargo check -p arcforge-rars -p rars-cli --lib --bins --tests --locked --target powerpc-unknown-linux-gnu
 
   # Every optional-feature combination of the library, without workspace
   # feature unification. Running the unit tests is most of each set's time, so
@@ -394,7 +394,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
-          printf '[profile.dev.package.rars]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+          printf '[profile.dev.package.arcforge-rars]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       # Pull requests run a pairwise set's tests and build the rest; pushes to
       # master, and pull requests labelled `full-tests`, run every set.
       - name: Lint and test the library without workspace feature unification
@@ -410,7 +410,7 @@ jobs:
       # frame there that optimisation would hide, so it alone runs unoptimised.
       - name: Code a solid PPMd chain on a 1 MiB stack unoptimised
         if: matrix.stack
-        run: cargo test -p rars --locked --lib --no-default-features --features write --config 'profile.dev.package.rars.opt-level=0' a_solid_ppmd_chain_codes_on_a_1_mib_stack
+        run: cargo test -p arcforge-rars --locked --lib --no-default-features --features write --config 'profile.dev.package.arcforge-rars.opt-level=0' a_solid_ppmd_chain_codes_on_a_1_mib_stack
       - name: Check encoder memory bounds without workspace feature unification
         if: matrix.memory != ''
         env:
@@ -418,5 +418,5 @@ jobs:
         run: |
           set -euo pipefail
           for features in $SETS; do
-            cargo test -p rars --locked --no-default-features --features "$features" --test encoder_memory_regression
+            cargo test -p arcforge-rars --locked --no-default-features --features "$features" --test encoder_memory_regression
           done

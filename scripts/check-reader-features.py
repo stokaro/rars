@@ -40,7 +40,7 @@ def main():
         flags = ["--features", ",".join(combination)] if combination else []
         print(f"Checking {name}", flush=True)
         commands = [
-            ["cargo", "clippy", "-p", "rars", "--no-default-features", *flags, "--lib", *common, "--", "-D", "warnings"],
+            ["cargo", "clippy", "-p", "arcforge-rars", "--no-default-features", *flags, "--lib", *common, "--", "-D", "warnings"],
             ["cargo", "test", *consumer, *flags, *common],
         ]
         if not combination:
