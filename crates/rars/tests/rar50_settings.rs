@@ -190,6 +190,7 @@ fn every_setting_can_be_set() {
                 .with_filter_search(target.filter_search())
                 .with_match_candidates(target.match_candidates())
                 .with_greedy(target.greedy())
+                .with_short_matches(target.short_matches())
                 .with_lazy_matching(target.lazy_matching())
                 .with_lazy_lookahead(target.lazy_lookahead())
                 .with_shortest_path(target.shortest_path())
@@ -227,6 +228,21 @@ fn a_lazy_parse_over_long_chains_reads_back() {
     }
 }
 
+/// The greedy and the lazy parse without short matches: what no level does,
+/// read back.
+#[test]
+fn a_parse_without_short_matches_reads_back() {
+    for level in [1, 2] {
+        let settings = Rar50Settings::for_level(level).unwrap();
+        for solid in [false, true] {
+            let without = settings.with_short_matches(false);
+            let bytes = with_settings(ArchiveVersion::Rar50, solid, without);
+            assert!(bytes != with_settings(ArchiveVersion::Rar50, solid, settings));
+            read_back(bytes);
+        }
+    }
+}
+
 /// What this fork adds to a level's settings is a knob no level of the
 /// ladder turns on, so the ladder writes what upstream's writes.
 #[test]
@@ -234,6 +250,7 @@ fn no_level_turns_on_a_fork_knob() {
     for level in 1..=5 {
         let settings = Rar50Settings::for_level(level).unwrap();
         assert_eq!(settings.screening(), None, "level {level}");
+        assert!(settings.short_matches(), "level {level}");
         assert!(!settings.long_chains(), "level {level}");
         assert_eq!(settings.whole_member_shortest_path(), None, "level {level}");
     }

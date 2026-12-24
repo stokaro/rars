@@ -546,6 +546,11 @@ pub struct EncodeOptions {
     /// without looking ahead. The fastest parse there is. Lazy matching and
     /// the optimal parse each take precedence over it.
     pub greedy: bool,
+    /// Whether parses take matches under four bytes: the greedy and lazy ones
+    /// unpriced, where they find none longer, and the optimal one where its
+    /// prices favor them, in every pass but one at guessed prices. The lazy
+    /// parse over long chains takes none either way.
+    pub short_matches: bool,
     /// How soon the optimal parse's binary-tree search gives up at a position
     /// whose matches stay short, as most positions of poorly compressible
     /// data do. At 0 it visits as many nodes as `max_match_candidates`
@@ -632,6 +637,7 @@ impl EncodeOptions {
             nice_match_length: NICE_MATCH_LENGTH,
             parse_passes: OPTIMAL_PARSE_PASSES,
             greedy: false,
+            short_matches: true,
             tree_impatience: 0,
             long_chains: false,
             whole_member_shortest_path: None,
@@ -697,6 +703,11 @@ impl EncodeOptions {
 
     pub const fn with_screening(mut self, screening: Option<Rar50Screening>) -> Self {
         self.screening = screening;
+        self
+    }
+
+    pub const fn with_short_matches(mut self, enabled: bool) -> Self {
+        self.short_matches = enabled;
         self
     }
 
@@ -4145,7 +4156,8 @@ fn price_optimal_paths_with_state<const RING: bool>(
     let mut known_end = 0usize;
     let mut near = NearArrivals::none();
     // Guessed prices are too rough to tell which short matches pay.
-    let mut short_matches = prices.is_some().then(|| ShortMatches::new(combined, start));
+    let mut short_matches =
+        (options.short_matches && prices.is_some()).then(|| ShortMatches::new(combined, start));
     let mut paths = Arrivals {
         price,
         length: arrive_length,

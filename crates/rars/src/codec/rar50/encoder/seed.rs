@@ -37,8 +37,8 @@ pub(super) fn seed_tokens(
             .map(|&(length, distance)| ((length as usize).min(room(pos)), distance as usize))
             .filter(|&(length, distance)| length >= 4 + usize::from(distance > THREE_REACH))
     };
-    let mut short_matches =
-        (end - start >= SHORT_BLOCK).then(|| ShortMatches::new(combined, start));
+    let mut short_matches = (options.short_matches && end - start >= SHORT_BLOCK)
+        .then(|| ShortMatches::new(combined, start));
     let shortest = if short_matches.is_some() { 2 } else { 4 };
 
     tokens.clear();

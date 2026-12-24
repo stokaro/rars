@@ -379,3 +379,35 @@ fn a_member_linked_in_stretches_matches_back_into_the_one_before() {
         );
     }
 }
+
+#[test]
+fn without_short_matches_a_parse_takes_none() {
+    let data = integers(20_000);
+    for greedy in [false, true] {
+        let options = EncodeOptions::new(8)
+            .with_greedy(greedy)
+            .with_lazy_matching(!greedy);
+        let short = |options: EncodeOptions| {
+            let tokens: Buffer<EncodeToken> = lazy_tokens(
+                &data,
+                0..data.len(),
+                MemberSearch::Fresh,
+                options,
+                DISTANCE_TABLE_SIZE_50,
+                None,
+                &Allowance::default(),
+            )
+            .unwrap();
+            tokens
+                .iter()
+                .filter(|token| matches!(token, EncodeToken::Match { length: 2 | 3, .. }))
+                .count()
+        };
+        assert!(short(options) > 100, "greedy {greedy}");
+        assert_eq!(
+            short(options.with_short_matches(false)),
+            0,
+            "greedy {greedy}"
+        );
+    }
+}

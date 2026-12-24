@@ -137,7 +137,9 @@ impl ShortSearch {
         options: EncodeOptions,
         fresh: bool,
     ) -> Self {
-        let on = block.len() >= SHORT_BLOCK && options.max_match_candidates != 0;
+        let on = options.short_matches
+            && block.len() >= SHORT_BLOCK
+            && options.max_match_candidates != 0;
         Self {
             on,
             fresh: (on && fresh).then(|| ShortMatches::new(input, block.start)),

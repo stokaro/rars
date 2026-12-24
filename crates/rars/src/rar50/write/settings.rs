@@ -116,6 +116,21 @@ impl Rar50Settings {
         self
     }
 
+    /// Whether the parses take matches under four bytes.
+    pub const fn short_matches(&self) -> bool {
+        self.encode.short_matches
+    }
+
+    /// Let the parses take matches of two and three bytes, as every level
+    /// does. The greedy and lazy ones take one where they find none longer,
+    /// without pricing it, so it can make text longer. The shortest path
+    /// takes one where it pays, once it prices against the block's own
+    /// tables, and spends time looking for them everywhere.
+    pub const fn with_short_matches(mut self, enabled: bool) -> Self {
+        self.encode = self.encode.with_short_matches(enabled);
+        self
+    }
+
     /// Whether the parse looks ahead before it takes a match.
     pub const fn lazy_matching(&self) -> bool {
         self.encode.lazy_matching
