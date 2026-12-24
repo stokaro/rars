@@ -212,7 +212,8 @@ impl Rar50Settings {
 
     /// Give up a tree search early where matches stay short: 0 never does,
     /// 1 counts a node that does not lengthen a match shorter than six bytes
-    /// as four, 2 also stops at a hash collision.
+    /// as four, or as a third of the candidates before there is any match, 2
+    /// also stops at a hash collision.
     pub const fn with_tree_impatience(mut self, impatience: u8) -> Self {
         self.encode = self.encode.with_tree_impatience(impatience);
         self

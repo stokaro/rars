@@ -562,9 +562,10 @@ pub struct EncodeOptions {
     /// whose matches stay short, as most positions of poorly compressible
     /// data do. At 0 it visits as many nodes as `max_match_candidates`
     /// allows. At 1, a node that does not lengthen the longest match while it
-    /// is shorter than six bytes counts as four of them. At 2, a node that
-    /// does not share the position's first four bytes, a hash collision, also
-    /// ends the search.
+    /// is shorter than six bytes counts as four of them, and before there is
+    /// any match as a third of `max_match_candidates` where that is more. At
+    /// 2, a node that does not share the position's first four bytes, a hash
+    /// collision, also ends the search.
     /// The search is quicker and finds fewer of the rarer matches. Hash
     /// chains ignore it.
     pub tree_impatience: u8,
