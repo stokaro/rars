@@ -63,10 +63,17 @@ In order, on top of the upstream base. The issues are ArcForge's.
 | 005a6e87 | rar50: Search sparsely filled rows in the greedy parse | stokaro/arcforge#1004 | not offered |
 | 39a1ef72 | match_finder: Give up after three nodes without a match at any budget | stokaro/arcforge#403 | not offered |
 
+One was added after the sync was finished, and sits on top of the branch:
+
+| Commit | Change | Issue | Upstream |
+| --- | --- | --- | --- |
+| 0e7b3b3e | rar50: Price a single pass of the shortest path from a quick parse | stokaro/arcforge#1004 | not offered |
+
 Three more commits belong to the branch: the CI workflow for it, this
 file, and "crates: Publish the library as arcforge-rars", which renames the
-package for crates.io and stays the last commit of the branch. Cargo selects
-a package by that name, so the commands below say `-p arcforge-rars`.
+package for crates.io. A sync puts the last two back at the end, the rename
+last of all. Cargo selects a package by that name, so the commands below say
+`-p arcforge-rars`.
 
 ### Settings and knobs
 
@@ -87,6 +94,7 @@ from its default:
 | `with_long_chains` | off | the lazy parse also walks chains keyed on twelve bytes and chooses by what each choice costs in its block | "Parse lazily over twelve-byte chains" |
 | `with_whole_member_shortest_path` | `None` | with long chains, a whole member of 2 KiB to 4 MiB, and longer binaries, take the shortest path where samples say it does better | "Code binaries and whole members by shortest path at level 3" |
 | `with_short_matches` | on | the parses look for matches of two and three bytes, as upstream's do; off, they take none | "Let settings leave out matches of two and three bytes" |
+| `with_seeded_pricing` | off | a shortest path of one pass prices from a quick parse of the block, where it had to guess | "Price a single pass of the shortest path from a quick parse" |
 | `with_sparse_rows` | off | the greedy parse of a window of a mebibyte or more searches rows it fills sparsely | "Search sparsely filled rows in the greedy parse" |
 | `with_screening` | `None` | names, as `Rar50Screening`, what the filter search and the store probe measure with in place of the ladder's values; `None` follows the ladder | "Let settings name what the filter search and store probe use" |
 
@@ -134,7 +142,7 @@ These modifications are gone, or went into others:
 | rar50: Search a member in runs side by side in one job, with its two knobs | `d50cb75e` (#1168) and #1169: one tree for all runs, on every thread |
 | match_finder: Copy a stretch's links aside in runs | the same: nothing is set aside |
 | rar50: Do not leave a single-pass job alone in the last wave | the same: the runs of a job share the wave's tree, so none waits alone |
-| rar50: Let the shortest path price its first pass against a quick parse, with its knob | `26e47ce5` (#1280): two passes are now a quick walk and one pricing. Its rule for a descent without a match stays, as "Give up after three nodes without a match at any budget" |
+| rar50: Let the shortest path price its first pass against a quick parse, with its knob | `26e47ce5` (#1280) at first: two passes are now a quick walk and one pricing. They also do what only repricing needs, which took up to 14% more cycles, so the knob is back for a parse of one pass, as "Price a single pass of the shortest path from a quick parse". Its rule for a descent without a match stays, as "Give up after three nodes without a match at any budget" |
 | member_batches: Write the larger member first in the reuse test | `95138658` (#1166) |
 | rar50_settings: Check that no level turns on a fork knob | not upstream's; folded into the commits that add the knobs |
 
@@ -145,7 +153,8 @@ now "Search rows of the newest positions in the short lazy parses", next to
 upstream's shared links. Two knobs are new, `with_short_matches` and
 `with_sparse_rows`: with upstream's searches ArcForge's levels 1 and 2 took
 more time than before on text and x86 code, and these take less. ArcForge's
-record has the measurements.
+record has the measurements. `with_seeded_pricing` came back after them, for
+level 5.
 
 "Check, rebuild and write recovery volumes in stripes" stays beside
 upstream's `VolumeRepair`, which holds a whole set in memory and writes no
