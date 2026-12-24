@@ -301,7 +301,8 @@ const SHARED_WINDOW_LIMIT: usize = crate::codec::rar50::PACKED_WINDOW_LIMIT;
 /// ([`ChainLinks`]). They take their history from it, so only the first of a
 /// group needs its own. Runs that search rows of their newest positions leave
 /// the window unlinked, unless the wave has threads to spare for a run's
-/// blocks, which only links let them take side by side.
+/// blocks, which only links let them take side by side. So do runs that fill
+/// chains of long keys as they are parsed.
 fn share_member_windows(
     jobs: &mut [BlockJob],
     plan: &CompressPlan,
@@ -528,7 +529,7 @@ fn share_group(
         && bounds.iter().all(|&(start, end)| {
             crate::codec::rar50::searches_rows(end - start.saturating_sub(dictionary), options)
         });
-    let links = if options.optimal_parse || on_rows {
+    let links = if options.optimal_parse || on_rows || options.walks_long_chains() {
         None
     } else {
         let links = ChainLinks::build(&window, 0..window.len(), dictionary, allowance)?;

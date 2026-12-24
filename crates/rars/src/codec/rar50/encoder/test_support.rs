@@ -283,12 +283,12 @@ pub(super) fn encode_lz_block_in_window(
     progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Vec<u8>> {
     let allowance = match &search {
-        MemberSearch::Fresh | MemberSearch::Lazy(_) | MemberSearch::Rows(_) => Allowance::default(),
         MemberSearch::Optimal(collector) => match &collector.finder {
             CollectorFinder::Packed(finder) => finder.allowance(),
             CollectorFinder::Tree(finder, _) => finder.allowance(),
             CollectorFinder::Chains(finder) => finder.allowance(),
         },
+        _ => Allowance::default(),
     };
     encode_lz_block_with_allowance(
         combined,
@@ -461,12 +461,12 @@ pub(super) fn encode_tokens_with_progress(
     progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Buffer<EncodeToken>> {
     let allowance = match &search {
-        MemberSearch::Fresh | MemberSearch::Lazy(_) | MemberSearch::Rows(_) => Allowance::default(),
         MemberSearch::Optimal(collector) => match &collector.finder {
             CollectorFinder::Packed(finder) => finder.allowance(),
             CollectorFinder::Tree(finder, _) => finder.allowance().clone(),
             CollectorFinder::Chains(finder) => finder.allowance().clone(),
         },
+        _ => Allowance::default(),
     };
     encode_tokens_with_allowance(
         combined,

@@ -152,8 +152,9 @@ impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
         Self::bytes_with_hash_bits(window, Self::reach_hash_bits(reach))
     }
 
+    /// What [`MatchFinder::with_hash_bits`] allocates.
     #[cfg(feature = "write")]
-    fn bytes_with_hash_bits(window: usize, hash_bits: u32) -> u64 {
+    pub(crate) fn bytes_with_hash_bits(window: usize, hash_bits: u32) -> u64 {
         let links = window
             .max(1)
             .checked_next_power_of_two()
@@ -191,10 +192,15 @@ impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
 }
 
 impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
-    const HASH_BITS: u32 = match MIN_MATCH {
+    pub(crate) const HASH_BITS: u32 = match MIN_MATCH {
         3 => 16,
         4 | 6 | 32 => 17,
-        _ => panic!("match finder supports MIN_MATCH of 3, 4, 6 or 32"),
+        // The lazy parse's long chains (see `EncodeOptions::long_chains`):
+        // a key this long is rarer than a four-byte one, so a bucket shared
+        // with unrelated strings costs a walk more of its few candidates.
+        // The parse sizes them by its dictionary, up to this.
+        12 => 18,
+        _ => panic!("match finder supports MIN_MATCH of 3, 4, 6, 12 or 32"),
     };
 
     /// Builds a finder that remembers the last `window` positions.
@@ -206,6 +212,19 @@ impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
     /// rejects a match that is merely too far away.
     pub(crate) fn with_allowance(window: usize, allowance: &Allowance) -> Result<Self> {
         Self::build(window, Self::HASH_BITS, allowance)
+    }
+
+    /// A finder like [`Self::with_allowance`] with `1 << hash_bits` heads.
+    /// Two finders hang the same chains only where they have the same
+    /// heads, so the bits must not follow anything that differs between
+    /// finders for the same data, such as their windows.
+    #[cfg(feature = "write")]
+    pub(crate) fn with_hash_bits(
+        window: usize,
+        hash_bits: u32,
+        allowance: &Allowance,
+    ) -> Result<Self> {
+        Self::build(window, hash_bits, allowance)
     }
 
     fn build(window: usize, hash_bits: u32, allowance: &Allowance) -> Result<Self> {
@@ -253,6 +272,14 @@ impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
                     (hash ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 });
             (wide ^ (wide >> 32)) as u32
+        } else if MIN_MATCH == 12 {
+            // Two loads and two multiplies, the top bits of the second
+            // depending on all twelve bytes.
+            let low = u64::from_le_bytes(input[pos..pos + 8].try_into().expect("eight bytes"));
+            let high = u32::from_le_bytes(input[pos + 8..pos + 12].try_into().expect("four bytes"));
+            let wide = (low.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(high))
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            return (wide >> (64 - self.hash_bits)) as usize;
         } else if MIN_MATCH == 6 {
             // Six bytes do not fit the 32-bit mix, so they get a 64-bit one,
             // whose top bits depend on every byte. One eight-byte load where

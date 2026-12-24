@@ -22,11 +22,13 @@ use match_finder::shared::StretchLinks;
 
 #[cfg(test)]
 mod collector_tests;
+mod long_chains;
 mod seed;
 mod shared_tree;
 mod short_matches;
 #[cfg(test)]
 mod test_support;
+use long_chains::LongChainFinder;
 use seed::seed_tokens;
 pub(crate) use shared_tree::{
     ample_shared_matches, code_runs_on_shared_tree, least_shared_matches, shared_tree_bytes,
@@ -535,6 +537,13 @@ pub struct EncodeOptions {
     /// The search is quicker and finds fewer of the rarer matches. Hash
     /// chains ignore it.
     pub tree_impatience: u8,
+    /// Let the lazy parse walk chains keyed on twelve bytes beside the
+    /// four-byte ones, up to `max_match_candidates` of them, and choose
+    /// between literals and matches by what each is expected to cost in its
+    /// block. The long chains reach the long matches of text in a few
+    /// candidates where the four-byte ones need many. Greedy parsing and the
+    /// optimal parse ignore it.
+    pub long_chains: bool,
     /// What the writer measures with where it does not code with this parse:
     /// the filter search and the probe that decides whether a member is
     /// stored. `None` measures as rars's levels do.
@@ -589,6 +598,7 @@ impl EncodeOptions {
             parse_passes: OPTIMAL_PARSE_PASSES,
             greedy: false,
             tree_impatience: 0,
+            long_chains: false,
             screening: None,
         }
     }
@@ -596,6 +606,17 @@ impl EncodeOptions {
     pub const fn with_screening(mut self, screening: Option<Rar50Screening>) -> Self {
         self.screening = screening;
         self
+    }
+
+    pub const fn with_long_chains(mut self, enabled: bool) -> Self {
+        self.long_chains = enabled;
+        self
+    }
+
+    /// Whether blocks are parsed over chains of twelve-byte keys, which each
+    /// run fills for itself.
+    pub(crate) const fn walks_long_chains(&self) -> bool {
+        self.long_chains && !self.optimal_parse && !self.parses_greedily()
     }
 
     pub const fn with_greedy(mut self, enabled: bool) -> Self {
@@ -1073,7 +1094,7 @@ fn streaming_blocks_from(
     )?;
     let handed = match search {
         SharedMemberSearch::Optimal(collector) => collector.into_handed(),
-        SharedMemberSearch::Lazy(_) | SharedMemberSearch::Rows(_) => None,
+        _ => None,
     };
     Ok((output, handed))
 }
@@ -1577,6 +1598,7 @@ fn code_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
             match &mut shared {
                 SharedMemberSearch::Optimal(collector) => MemberSearch::Optimal(collector),
                 SharedMemberSearch::Rows(rows) => MemberSearch::Rows(rows),
+                SharedMemberSearch::Long(finder) => MemberSearch::Long(finder),
                 SharedMemberSearch::Lazy(_) => unreachable!("coded over links above"),
             },
             &records,
@@ -1872,6 +1894,10 @@ fn finder_window(options: EncodeOptions, reach: usize) -> usize {
 ///
 /// `window` is what the links cover, history and all.
 pub(crate) fn lazy_parse_workspace(options: EncodeOptions, window: usize, block: usize) -> u64 {
+    if options.walks_long_chains() {
+        return LongChainFinder::bytes_for_window(window, options)
+            .saturating_add(lazy_block_workspace(options, block));
+    }
     let stretch = linked_stretch(options).max(block);
     let (links, ends) = ChainLinks::bytes_for_window(
         window.min(stretch.saturating_add(options.max_match_distance)),
@@ -1913,6 +1939,9 @@ pub(crate) fn shared_lazy_workspace(
     window: usize,
     block: usize,
 ) -> u64 {
+    if options.walks_long_chains() {
+        return lazy_parse_workspace(options, window, block);
+    }
     let (links, ends) = ChainLinks::bytes_for_window(run.saturating_add(history));
     links
         .max(rows_bytes(options, window))
@@ -2010,6 +2039,8 @@ enum MemberSearch<'a> {
     Lazy(&'a ChainLinks),
     /// The member's rows, which the parse fills block by block.
     Rows(&'a mut MatchRows),
+    /// The member's chains of long and short keys, filled the same way.
+    Long(&'a mut LongChainFinder),
     /// The member's match collector, which the optimal parse feeds block by
     /// block.
     Optimal(&'a mut OptimalCollector),
@@ -2112,6 +2143,7 @@ enum SharedMemberSearch {
     /// Over the whole window, where the run's group has linked it.
     Lazy(Option<std::sync::Arc<ChainLinks>>),
     Rows(MatchRows),
+    Long(LongChainFinder),
     Optimal(OptimalCollector),
 }
 
@@ -2129,6 +2161,8 @@ impl SharedMemberSearch {
             Self::Optimal(OptimalCollector::with_allowance(
                 combined, start, options, allowance,
             )?)
+        } else if options.walks_long_chains() {
+            Self::Long(LongChainFinder::new(combined, start, options, allowance)?)
         } else if searches_rows(combined.len(), options) && !(alone && crate::parallel::may_nest())
         {
             let from = start.saturating_sub(options.max_match_distance);
@@ -2147,6 +2181,7 @@ impl SharedMemberSearch {
 /// further ahead than two that would be with newer positions in its row.
 pub(crate) fn searches_rows(window: usize, options: EncodeOptions) -> bool {
     !options.optimal_parse
+        && !options.walks_long_chains()
         && options.max_match_candidates <= ROW_POSITIONS
         && (!options.lazy_matching || options.lazy_lookahead <= 2)
         && MatchRows::fit(window.min(options.max_match_distance))
@@ -4506,6 +4541,26 @@ fn lazy_tokens<T: From<EncodeToken>>(
     progress: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<T>> {
+    if options.walks_long_chains() {
+        let mut own;
+        let finder = match search {
+            MemberSearch::Long(finder) => finder,
+            _ => {
+                let window = &combined[..block.end];
+                own = LongChainFinder::new(window, block.start, options, allowance)?;
+                &mut own
+            }
+        };
+        return long_chains::long_chain_tokens(
+            combined,
+            block,
+            finder,
+            options,
+            distance_size,
+            progress,
+            allowance,
+        );
+    }
     let own;
     let links = match search {
         MemberSearch::Lazy(links) => links,

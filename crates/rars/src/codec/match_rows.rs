@@ -118,20 +118,32 @@ impl MatchRows {
         reach: usize,
         mut offer: impl FnMut(usize) -> bool,
     ) {
-        let (bucket, tag) = Self::key(word);
-        let row = self.rows[bucket];
-        for &slot in &row[..most.min(ROW_POSITIONS)] {
-            let stored = (slot & SLOT_POSITION) as usize;
-            // Empty slots are past any reach. A position searched again after
-            // a look ahead is in its own row.
-            let distance = (pos + 1).wrapping_sub(stored);
-            if stored == 0 || distance > reach {
-                break;
-            }
-            if slot & !SLOT_POSITION == tag && distance != 0 && offer(distance) {
+        for (distance, may_match) in self.candidates(pos, word).take(most) {
+            if distance > reach || may_match && offer(distance) {
                 break;
             }
         }
+    }
+
+    /// The distances from `pos`, whose four bytes are `word`, to the newest
+    /// positions of its bucket before it, nearest first, and whether each may
+    /// start with the same bytes.
+    #[inline(always)]
+    pub(crate) fn candidates(
+        &self,
+        pos: usize,
+        word: u32,
+    ) -> impl Iterator<Item = (usize, bool)> + use<> {
+        let (bucket, tag) = Self::key(word);
+        self.rows[bucket]
+            .into_iter()
+            .take_while(|&slot| slot & SLOT_POSITION != 0)
+            .filter_map(move |slot| {
+                // A position searched again after a look ahead is in its own
+                // row, and so may be newer ones.
+                let distance = (pos + 1).checked_sub((slot & SLOT_POSITION) as usize)?;
+                (distance != 0).then_some((distance, slot & !SLOT_POSITION == tag))
+            })
     }
 }
 
