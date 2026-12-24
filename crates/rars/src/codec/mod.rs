@@ -19,6 +19,8 @@ mod lz_copy;
 mod lz_slots;
 #[cfg(any(test, feature = "write"))]
 mod match_finder;
+#[cfg(feature = "write")]
+pub(crate) mod match_rows;
 #[cfg(any(test, feature = "write"))]
 pub(crate) mod noise;
 #[cfg(feature = "write")]

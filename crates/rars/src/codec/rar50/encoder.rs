@@ -10,6 +10,7 @@ use crate::codec::byte_stats::byte_counts;
 use crate::codec::chain_links::ChainLinks;
 use crate::codec::huffman::{level_tokens_against, CodeTable, LevelToken};
 use crate::codec::lazy_parse::{self, MatchCandidate};
+use crate::codec::match_rows::{MatchRows, ROW_POSITIONS};
 
 /// No finder looks for matches shorter than 4 bytes, so candidate positions are
 /// chained by a hash of their first 4 bytes. The shortest-path parse finds
@@ -1044,7 +1045,9 @@ fn streaming_blocks_from(
     } else if let Some(RunFinder::Links(links)) = finder {
         SharedMemberSearch::Lazy(Some(links))
     } else {
-        SharedMemberSearch::new(combined, start, options, allowance)?
+        // Without a group, idle threads may take the blocks side by side.
+        let alone = finder.is_none();
+        SharedMemberSearch::new(combined, start, alone, options, allowance)?
     };
     let mut block_start = start;
     let blocks = blocks.iter().enumerate().map(|(index, &(end, is_last))| {
@@ -1070,7 +1073,7 @@ fn streaming_blocks_from(
     )?;
     let handed = match search {
         SharedMemberSearch::Optimal(collector) => collector.into_handed(),
-        SharedMemberSearch::Lazy(_) => None,
+        SharedMemberSearch::Lazy(_) | SharedMemberSearch::Rows(_) => None,
     };
     Ok((output, handed))
 }
@@ -1164,7 +1167,7 @@ pub(crate) fn encode_filtered_run(
     } = *coding;
     let blocks = filter_blocks_in_place(&mut window[start..], filters, file_offset, allowance)?;
     let combined = &window[..];
-    let mut search = SharedMemberSearch::new(combined, start, options, allowance)?;
+    let mut search = SharedMemberSearch::new(combined, start, true, options, allowance)?;
     let blocks = blocks.into_iter().map(|(block, records)| {
         let block = start + block.start..start + block.end;
         let last = is_last && block.end == combined.len();
@@ -1458,7 +1461,7 @@ fn encode_member_with_allowance(
             progress,
         );
     }
-    let mut search = SharedMemberSearch::new(combined, start, options, allowance)?;
+    let mut search = SharedMemberSearch::new(combined, start, true, options, allowance)?;
     let blocks = MemberBlocks::new(combined, start).map(|block| {
         let last = block.end == combined.len();
         (block, NO_RECORDS, last)
@@ -1534,7 +1537,7 @@ fn code_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
     mut progress: Option<&mut dyn FnMut(usize) -> bool>,
     emit: &mut dyn FnMut(Range<usize>, Buffer<u8>) -> Result<()>,
 ) -> Result<()> {
-    let collector = match search {
+    let mut shared = match search {
         SharedMemberSearch::Lazy(links) => {
             return linked_lazy_blocks(
                 combined,
@@ -1546,21 +1549,21 @@ fn code_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
                 emit,
             );
         }
-        SharedMemberSearch::Optimal(collector) => collector,
+        SharedMemberSearch::Optimal(collector) if crate::parallel::may_nest() => {
+            return pipelined_optimal_blocks(
+                combined,
+                blocks,
+                collector,
+                coding,
+                &mut |block, packed| {
+                    let done = block.end - start;
+                    emit(block, packed)?;
+                    report_through(&mut progress, done)
+                },
+            );
+        }
+        shared => shared,
     };
-    if crate::parallel::may_nest() {
-        return pipelined_optimal_blocks(
-            combined,
-            blocks,
-            collector,
-            coding,
-            &mut |block, packed| {
-                let done = block.end - start;
-                emit(block, packed)?;
-                report_through(&mut progress, done)
-            },
-        );
-    }
     for (block, records, is_last) in blocks {
         let completed = block.start - start;
         let mut block_progress = |position: usize| {
@@ -1571,7 +1574,11 @@ fn code_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
         let packed = encode_lz_block_with_allowance(
             combined,
             block.clone(),
-            MemberSearch::Optimal(collector),
+            match &mut shared {
+                SharedMemberSearch::Optimal(collector) => MemberSearch::Optimal(collector),
+                SharedMemberSearch::Rows(rows) => MemberSearch::Rows(rows),
+                SharedMemberSearch::Lazy(_) => unreachable!("coded over links above"),
+            },
             &records,
             is_last,
             coding,
@@ -1869,7 +1876,18 @@ pub(crate) fn lazy_parse_workspace(options: EncodeOptions, window: usize, block:
     let (links, ends) = ChainLinks::bytes_for_window(
         window.min(stretch.saturating_add(options.max_match_distance)),
     );
-    links.saturating_add(ends.max(lazy_block_workspace(options, block)))
+    links
+        .max(rows_bytes(options, window))
+        .saturating_add(ends.max(lazy_block_workspace(options, block)))
+}
+
+/// What a parse of a window of `window` bytes holds where it searches rows.
+fn rows_bytes(options: EncodeOptions, window: usize) -> u64 {
+    if searches_rows(window, options) {
+        MatchRows::bytes()
+    } else {
+        0
+    }
 }
 
 /// [`lazy_parse_workspace`] without the links, for blocks of up to `block`
@@ -1886,15 +1904,19 @@ fn lazy_block_workspace(options: EncodeOptions, block: usize) -> u64 {
 }
 
 /// What a run of `run` bytes adds to a window that is linked for all its runs
-/// at once, with `history` more of the window where it is the first.
+/// at once, with `history` more of the window where it is the first. The run
+/// can search rows of its own instead, over a window of `window` bytes.
 pub(crate) fn shared_lazy_workspace(
     options: EncodeOptions,
     run: usize,
     history: usize,
+    window: usize,
     block: usize,
 ) -> u64 {
     let (links, ends) = ChainLinks::bytes_for_window(run.saturating_add(history));
-    links.saturating_add(ends.max(lazy_block_workspace(options, block)))
+    links
+        .max(rows_bytes(options, window))
+        .saturating_add(ends.max(lazy_block_workspace(options, block)))
 }
 
 fn huffman_workspace() -> u64 {
@@ -1986,6 +2008,8 @@ enum MemberSearch<'a> {
     Fresh,
     /// Links over all the block may reach back to.
     Lazy(&'a ChainLinks),
+    /// The member's rows, which the parse fills block by block.
+    Rows(&'a mut MatchRows),
     /// The member's match collector, which the optimal parse feeds block by
     /// block.
     Optimal(&'a mut OptimalCollector),
@@ -2011,6 +2035,9 @@ pub(crate) enum RunFinder {
     Tree(RunTree),
     /// The links of the group's window, for the lazy and greedy parses.
     Links(std::sync::Arc<ChainLinks>),
+    /// None, for a lazy or greedy parse whose group left its window unlinked
+    /// because the run searches rows, or long chains, of its own.
+    Own,
 }
 
 /// What the links of one window slot take in a tree over a window of
@@ -2084,13 +2111,17 @@ fn collector_at(
 enum SharedMemberSearch {
     /// Over the whole window, where the run's group has linked it.
     Lazy(Option<std::sync::Arc<ChainLinks>>),
+    Rows(MatchRows),
     Optimal(OptimalCollector),
 }
 
 impl SharedMemberSearch {
+    /// `alone` says that the threads around this parse, where they are free,
+    /// can take its blocks: only links let them.
     fn new(
         combined: &[u8],
         start: usize,
+        alone: bool,
         options: EncodeOptions,
         allowance: &Allowance,
     ) -> Result<Self> {
@@ -2098,10 +2129,28 @@ impl SharedMemberSearch {
             Self::Optimal(OptimalCollector::with_allowance(
                 combined, start, options, allowance,
             )?)
+        } else if searches_rows(combined.len(), options) && !(alone && crate::parallel::may_nest())
+        {
+            let from = start.saturating_sub(options.max_match_distance);
+            Self::Rows(MatchRows::new(combined, from, start, allowance)?)
         } else {
             Self::Lazy(None)
         })
     }
+}
+
+/// Whether the lazy or greedy parse of a window of `window` bytes finds as
+/// much in rows of its newest positions as over links, for less. The two
+/// give the same candidates, so the choice does not show in the output.
+///
+/// The parse searches rows again at a position it has looked ahead to, and
+/// further ahead than two that would be with newer positions in its row.
+pub(crate) fn searches_rows(window: usize, options: EncodeOptions) -> bool {
+    !options.optimal_parse
+        && options.max_match_candidates <= ROW_POSITIONS
+        && (!options.lazy_matching || options.lazy_lookahead <= 2)
+        && MatchRows::fit(window.min(options.max_match_distance))
+        && MatchRows::fit(window)
 }
 
 /// The matches at every position of one block, found once and priced by every
@@ -4454,32 +4503,120 @@ fn lazy_tokens<T: From<EncodeToken>>(
     search: MemberSearch<'_>,
     options: EncodeOptions,
     distance_size: usize,
-    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
+    progress: Option<&mut dyn FnMut(usize) -> bool>,
     allowance: &Allowance,
 ) -> Result<Buffer<T>> {
-    let start = block.start;
-    let end = block.end;
-
     let own;
     let links = match search {
         MemberSearch::Lazy(links) => links,
+        MemberSearch::Rows(rows) => {
+            return tokens_among(
+                combined,
+                block,
+                rows,
+                options,
+                distance_size,
+                progress,
+                allowance,
+            );
+        }
         _ => {
             let reach = options.max_match_distance;
-            own = ChainLinks::build(combined, start.saturating_sub(reach)..end, reach, allowance)?;
+            let window = block.start.saturating_sub(reach)..block.end;
+            own = ChainLinks::build(combined, window, reach, allowance)?;
             &own
         }
     };
+    tokens_among(
+        combined,
+        block,
+        &mut &*links,
+        options,
+        distance_size,
+        progress,
+        allowance,
+    )
+}
+
+/// Where the lazy and greedy parses find the positions a match may start at.
+trait Candidates {
+    /// Makes the positions before `pos` candidates. A parse asks at each
+    /// position it searches, before it does.
+    fn catch_up(&mut self, input: &[u8], pos: usize);
+
+    /// Hands `offer` the distances from `pos`, whose four bytes are `word`,
+    /// to the `most` newest candidates of its bucket, without those that
+    /// cannot start with the same bytes, nearest first and none over
+    /// `reach`, until it returns true.
+    fn walk(
+        &self,
+        pos: usize,
+        word: u32,
+        most: usize,
+        reach: usize,
+        offer: impl FnMut(usize) -> bool,
+    );
+}
+
+impl Candidates for &ChainLinks {
+    #[inline(always)]
+    fn catch_up(&mut self, _: &[u8], _: usize) {}
+
+    #[inline(always)]
+    fn walk(
+        &self,
+        pos: usize,
+        word: u32,
+        most: usize,
+        reach: usize,
+        offer: impl FnMut(usize) -> bool,
+    ) {
+        ChainLinks::walk(self, pos, word, most, reach, offer);
+    }
+}
+
+impl Candidates for MatchRows {
+    #[inline(always)]
+    fn catch_up(&mut self, input: &[u8], pos: usize) {
+        MatchRows::catch_up(self, input, pos);
+    }
+
+    #[inline(always)]
+    fn walk(
+        &self,
+        pos: usize,
+        word: u32,
+        most: usize,
+        reach: usize,
+        offer: impl FnMut(usize) -> bool,
+    ) {
+        MatchRows::walk(self, pos, word, most, reach, offer);
+    }
+}
+
+/// The lazy parse, or the greedy one, among the matches `candidates` leads to.
+fn tokens_among<T: From<EncodeToken>, C: Candidates>(
+    combined: &[u8],
+    block: Range<usize>,
+    candidates: &mut C,
+    options: EncodeOptions,
+    distance_size: usize,
+    mut progress: Option<&mut dyn FnMut(usize) -> bool>,
+    allowance: &Allowance,
+) -> Result<Buffer<T>> {
     if options.parses_greedily() {
         return greedy_tokens(
             combined,
             block,
-            links,
+            candidates,
             options,
             distance_size,
             progress,
             allowance,
         );
     }
+    let start = block.start;
+    let end = block.end;
     let mut tokens = Buffer::new(allowance);
     let mut short = ShortSearch::new(combined, &block, options, true);
     let mut pos = start;
@@ -4498,7 +4635,7 @@ fn lazy_tokens<T: From<EncodeToken>>(
                 combined,
                 pos,
                 end,
-                links,
+                candidates,
                 options,
                 &state,
                 distance_size,
@@ -4510,7 +4647,7 @@ fn lazy_tokens<T: From<EncodeToken>>(
                 combined,
                 pos,
                 end,
-                links,
+                candidates,
                 options,
                 &state,
                 distance_size,
@@ -4577,10 +4714,10 @@ const GREEDY_SHORT_MISSES: usize = 32;
 /// The greedy parse: at each position the best of the remembered distances and
 /// the first `max_match_candidates` positions of the hash chain, taken without
 /// looking ahead, or a shorter match at a remembered distance.
-fn greedy_tokens<T: From<EncodeToken>>(
+fn greedy_tokens<T: From<EncodeToken>, C: Candidates>(
     combined: &[u8],
     block: Range<usize>,
-    links: &ChainLinks,
+    candidates: &mut C,
     options: EncodeOptions,
     distance_size: usize,
     mut progress: Option<&mut dyn FnMut(usize) -> bool>,
@@ -4606,8 +4743,6 @@ fn greedy_tokens<T: From<EncodeToken>>(
         let max_length = (end - pos).min(MAX_ENCODER_MATCH_LENGTH);
         let max_distance = pos.min(options.max_match_distance);
         let here = word(pos);
-        let tag = ChainLinks::tag_of(here);
-        let mut distance = 0;
         let mut best = None;
         for &distance in &state.reps {
             if distance != 0 && distance <= max_distance && word(pos - distance) == here {
@@ -4615,17 +4750,15 @@ fn greedy_tokens<T: From<EncodeToken>>(
                 consider_match_candidate(&mut best, &state, distance_size, length, distance);
             }
         }
-        for _ in 0..options.max_match_candidates {
-            let (step, link) = links.link(pos - distance);
-            distance += step;
-            if distance > max_distance {
-                break;
-            }
-            if distance != state.reps[0] && links.may_match(link, tag) {
+        candidates.catch_up(combined, pos);
+        let most = options.max_match_candidates;
+        candidates.walk(pos, here, most, max_distance, |distance| {
+            if distance != state.reps[0] {
                 let length = match_length(combined, pos, distance, max_length);
                 consider_match_candidate(&mut best, &state, distance_size, length, distance);
             }
-        }
+            false
+        });
         match best {
             Some(MatchCandidate {
                 length,
@@ -4770,11 +4903,11 @@ mod convergence_tests;
 /// match found one byte ahead (when computed) so the caller can reuse it for
 /// the next position instead of searching again.
 #[allow(clippy::too_many_arguments)]
-fn lazy_match_decision(
+fn lazy_match_decision<C: Candidates>(
     input: &[u8],
     pos: usize,
     end: usize,
-    links: &ChainLinks,
+    candidates: &mut C,
     options: EncodeOptions,
     state: &EncoderMatchState,
     distance_size: usize,
@@ -4786,18 +4919,27 @@ fn lazy_match_decision(
     }
     lazy_parse::defer(pos, end, options.lazy_lookahead, current, |at| {
         let chain = !noise.skips(input, at);
-        best_match_with(input, at, end, links, options, state, distance_size, chain)
+        best_match_with(
+            input,
+            at,
+            end,
+            candidates,
+            options,
+            state,
+            distance_size,
+            chain,
+        )
     })
 }
 
 /// The best match at `pos`, from the remembered distances and, when `chain`
 /// is set, the hash chain.
 #[allow(clippy::too_many_arguments)]
-fn best_match_with(
+fn best_match_with<C: Candidates>(
     input: &[u8],
     pos: usize,
     end: usize,
-    links: &ChainLinks,
+    candidates: &mut C,
     options: EncodeOptions,
     state: &EncoderMatchState,
     distance_size: usize,
@@ -4832,27 +4974,21 @@ fn best_match_with(
         let word = |at: usize| u32::from_le_bytes(input[at..at + 4].try_into().unwrap());
         let mut offset = probe_at(best);
         let mut wanted = word(pos + offset);
-        let tag = ChainLinks::tag_of(word(pos));
-        let mut distance = 0;
-        for _ in 0..options.max_match_candidates {
-            let (step, link) = links.link(pos - distance);
-            distance += step;
-            if distance > max_distance {
-                break;
-            }
-            if !links.may_match(link, tag) || word(pos - distance + offset) != wanted {
-                continue;
+        candidates.catch_up(input, pos);
+        let most = options.max_match_candidates;
+        candidates.walk(pos, word(pos), most, max_distance, |distance| {
+            if word(pos - distance + offset) != wanted {
+                return false;
             }
             let length = match_length(input, pos, distance, max_length);
             consider_match_candidate(&mut best, state, distance_size, length, distance);
-            if let Some(best) = best {
-                if best.length == max_length || best.length >= options.nice() {
-                    break;
-                }
+            if best.is_some_and(|best| best.length == max_length || best.length >= options.nice()) {
+                return true;
             }
             offset = probe_at(best);
             wanted = word(pos + offset);
-        }
+            false
+        });
     }
     best
 }

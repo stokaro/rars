@@ -10,7 +10,7 @@ use super::workspace::{Allowance, Buffer};
 use super::Result;
 use std::ops::Range;
 
-const HASH_BITS: u32 = 17;
+pub(crate) const HASH_BITS: u32 = 17;
 const BUCKETS: usize = 1 << HASH_BITS;
 
 /// How much of the window is linked as one piece, beside the others.
@@ -145,6 +145,33 @@ impl ChainLinks {
     #[inline(always)]
     pub(crate) fn may_match(&self, link: u32, tag: u32) -> bool {
         (link ^ tag) & !self.distances == 0
+    }
+
+    /// Hands `offer` the distances from `pos`, whose four bytes are `word`, to
+    /// the positions among the `most` before it in its chain that may start
+    /// with the same bytes, nearest first and none over `reach`, until it
+    /// returns true.
+    #[inline(always)]
+    pub(crate) fn walk(
+        &self,
+        pos: usize,
+        word: u32,
+        most: usize,
+        reach: usize,
+        mut offer: impl FnMut(usize) -> bool,
+    ) {
+        let tag = Self::tag_of(word);
+        let mut distance = 0;
+        for _ in 0..most {
+            let (step, link) = self.link(pos - distance);
+            distance += step;
+            if distance > reach {
+                break;
+            }
+            if self.may_match(link, tag) && offer(distance) {
+                break;
+            }
+        }
     }
 
     /// What the links of `window` positions take, and beside them, while they

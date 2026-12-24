@@ -309,9 +309,10 @@ fn the_seed_changes_to_the_distance_records_keep_to() {
     );
 }
 
-/// A member is linked a stretch at a time where its caller has not linked it.
+/// A member is linked a stretch at a time where its caller has not linked it,
+/// and searched over rows where they take less time.
 #[test]
-fn blocks_parse_alike_over_their_own_links_and_the_whole_windows() {
+fn blocks_parse_alike_over_links_and_over_rows() {
     let mut data = Vec::new();
     for index in 0..60_000u32 {
         data.extend_from_slice(&(index.wrapping_mul(2_654_435_761) >> 21).to_le_bytes());
@@ -343,6 +344,12 @@ fn blocks_parse_alike_over_their_own_links_and_the_whole_windows() {
                 parse(MemberSearch::Fresh),
                 parse(MemberSearch::Lazy(&links)),
                 "greedy {greedy}, from {start}"
+            );
+            let mut rows = MatchRows::new(&data, 0, start, &allowance).unwrap();
+            assert_eq!(
+                parse(MemberSearch::Rows(&mut rows)),
+                parse(MemberSearch::Lazy(&links)),
+                "over rows, greedy {greedy}, from {start}"
             );
         }
     }

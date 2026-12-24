@@ -258,7 +258,8 @@ struct SharedRun {
     offset: usize,
     /// The run's coded blocks, once it was coded on the wave's shared tree.
     coded: Option<Buffer<Buffer<u8>>>,
-    /// The group's links over `window`, for the lazy and greedy parses.
+    /// The group's links over `window`, for the lazy and greedy parses that
+    /// do not search rows.
     links: Option<std::sync::Arc<ChainLinks>>,
 }
 
@@ -298,7 +299,9 @@ const SHARED_WINDOW_LIMIT: usize = crate::codec::rar50::PACKED_WINDOW_LIMIT;
 ///
 /// The lazy and greedy parses' runs all go into a window that is linked once
 /// ([`ChainLinks`]). They take their history from it, so only the first of a
-/// group needs its own.
+/// group needs its own. Runs that search rows of their newest positions leave
+/// the window unlinked, unless the wave has threads to spare for a run's
+/// blocks, which only links let them take side by side.
 fn share_member_windows(
     jobs: &mut [BlockJob],
     plan: &CompressPlan,
@@ -322,6 +325,8 @@ fn share_member_windows(
                 && (searches_tree(job)
                     || crate::codec::rar50::packed_index_fits(window, start, options))
     };
+    let threads = crate::parallel::threads();
+    let on_rows = threads == 1 || jobs.len() >= threads.div_ceil(2);
     let next_to = |before: &BlockJob, after: &BlockJob| {
         chain || before.offset + before.data().len() == after.offset
     };
@@ -390,7 +395,7 @@ fn share_member_windows(
         })
         .collect();
     crate::parallel::for_each_mut(&mut builds, |_, (group, window_len, result)| {
-        *result = share_group(group, *window_len, options, allowance);
+        *result = share_group(group, *window_len, options, on_rows, allowance);
     });
     for (_, _, result) in builds {
         result?;
@@ -402,6 +407,7 @@ fn share_group(
     group: &mut [&mut BlockJob],
     window_len: usize,
     options: EncodeOptions,
+    on_rows: bool,
     allowance: &Allowance,
 ) -> Result<()> {
     let dictionary = options.max_match_distance;
@@ -518,7 +524,11 @@ fn share_group(
         SharedPackedIndex::finders_over(&window[index_start..], &chain_at, allowance)?
     }
     .into_iter();
-    let links = if options.optimal_parse {
+    let on_rows = on_rows
+        && bounds.iter().all(|&(start, end)| {
+            crate::codec::rar50::searches_rows(end - start.saturating_sub(dictionary), options)
+        });
+    let links = if options.optimal_parse || on_rows {
         None
     } else {
         let links = ChainLinks::build(&window, 0..window.len(), dictionary, allowance)?;
@@ -1609,7 +1619,7 @@ impl WaveWorkspace {
             // and what it packs to.
             let history = if opens { history } else { 0 };
             let bytes = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
-            shared_lazy_workspace(options, bytes(len), bytes(history), block)
+            shared_lazy_workspace(options, bytes(len), bytes(history), bytes(window), block)
                 .saturating_add(len)
                 .saturating_add(history)
                 .saturating_add(cap.saturating_mul(2))
@@ -3325,6 +3335,15 @@ fn encode_shared_block_job(
             &window[..end],
             start,
             RunFinder::Links(links.expect("just seen")),
+            cuts,
+            records,
+            coding,
+            Some(&mut block_done),
+        )?,
+        (None, None) if !plan.encode_options.optimal_parse => streaming_blocks_with_finder(
+            &window[..end],
+            start,
+            RunFinder::Own,
             cuts,
             records,
             coding,

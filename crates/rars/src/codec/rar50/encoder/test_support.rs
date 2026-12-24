@@ -283,7 +283,7 @@ pub(super) fn encode_lz_block_in_window(
     progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Vec<u8>> {
     let allowance = match &search {
-        MemberSearch::Fresh | MemberSearch::Lazy(_) => Allowance::default(),
+        MemberSearch::Fresh | MemberSearch::Lazy(_) | MemberSearch::Rows(_) => Allowance::default(),
         MemberSearch::Optimal(collector) => match &collector.finder {
             CollectorFinder::Packed(finder) => finder.allowance(),
             CollectorFinder::Tree(finder, _) => finder.allowance(),
@@ -461,7 +461,7 @@ pub(super) fn encode_tokens_with_progress(
     progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Buffer<EncodeToken>> {
     let allowance = match &search {
-        MemberSearch::Fresh | MemberSearch::Lazy(_) => Allowance::default(),
+        MemberSearch::Fresh | MemberSearch::Lazy(_) | MemberSearch::Rows(_) => Allowance::default(),
         MemberSearch::Optimal(collector) => match &collector.finder {
             CollectorFinder::Packed(finder) => finder.allowance(),
             CollectorFinder::Tree(finder, _) => finder.allowance().clone(),
@@ -526,7 +526,16 @@ pub(super) fn best_match(
     state: &EncoderMatchState,
     distance_size: usize,
 ) -> Option<MatchCandidate> {
-    best_match_with(input, pos, end, links, options, state, distance_size, true)
+    best_match_with(
+        input,
+        pos,
+        end,
+        &mut &*links,
+        options,
+        state,
+        distance_size,
+        true,
+    )
 }
 
 pub(super) fn encode_table_level_tokens(lengths: &[u8]) -> Vec<LevelToken> {

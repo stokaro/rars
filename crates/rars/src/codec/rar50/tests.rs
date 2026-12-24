@@ -1770,7 +1770,7 @@ fn should_lazy_emit_literal(
         input,
         pos,
         input.len(),
-        links,
+        &mut &*links,
         options,
         state,
         distance_size,
@@ -2640,7 +2640,7 @@ fn lazy_match_lookahead_stops_at_the_member_boundary() {
             input,
             4,
             input.len(),
-            &links,
+            &mut &links,
             EncodeOptions::default()
                 .with_lazy_matching(true)
                 .with_lazy_lookahead(4),
