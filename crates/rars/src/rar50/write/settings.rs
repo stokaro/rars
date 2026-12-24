@@ -205,6 +205,20 @@ impl Rar50Settings {
         self
     }
 
+    /// Whether a shortest path priced once prices from a quick parse.
+    pub const fn seeded_pricing(&self) -> bool {
+        self.encode.seeded_pricing
+    }
+
+    /// Give a shortest path of one pass the code lengths of a quick parse of
+    /// each block to price with, rather than a guess. It packs nearly as
+    /// small as two passes and takes less time. A parse of more passes
+    /// ignores it. No level uses it.
+    pub const fn with_seeded_pricing(mut self, enabled: bool) -> Self {
+        self.encode = self.encode.with_seeded_pricing(enabled);
+        self
+    }
+
     /// How soon a tree search gives up where matches stay short.
     pub const fn tree_impatience(&self) -> u8 {
         self.encode.tree_impatience

@@ -5970,6 +5970,19 @@ mod tests {
             .with_optimal_parse(true)
             .with_parse_passes(2)
             .with_nice_match_length(64);
+        short_runs_code_alike_at(options);
+        // One pass on the shared tree, and on the tree each run hands on.
+        short_runs_code_alike_at(options.with_parse_passes(1).with_seeded_pricing(true));
+    }
+
+    /// [`runs_shorter_than_the_dictionary_code_alike_on_any_thread_count`] at
+    /// `options`.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    fn short_runs_code_alike_at(options: EncodeOptions) {
+        const MIB: usize = 1024 * 1024;
         let data = joined_runs_input(MIB, 10_000);
         let sources = [EntrySource::from_bytes(data.clone())];
         let scratch = crate::scratch::case("short-runs-threads");
@@ -6057,6 +6070,14 @@ mod tests {
                 .with_tree_impatience(impatience);
             solid_runs_code_alike_at(options);
         }
+        let once = EncodeOptions::new(8)
+            .with_max_match_distance(MIB)
+            .with_optimal_parse(true)
+            .with_parse_passes(1)
+            .with_seeded_pricing(true)
+            .with_nice_match_length(64)
+            .with_tree_impatience(1);
+        solid_runs_code_alike_at(once);
     }
 
     /// [`solid_runs_code_alike_on_any_thread_count`] at `options`, with

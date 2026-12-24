@@ -197,6 +197,7 @@ fn every_setting_can_be_set() {
                 .with_shortest_path(target.shortest_path())
                 .with_nice_match_length(target.nice_match_length())
                 .with_parse_passes(target.parse_passes())
+                .with_seeded_pricing(target.seeded_pricing())
                 .with_tree_impatience(target.tree_impatience())
                 .with_long_chains(target.long_chains())
                 .with_whole_member_shortest_path(target.whole_member_shortest_path());
@@ -271,6 +272,31 @@ fn a_greedy_parse_over_sparse_rows_reads_back() {
     );
 }
 
+/// One pricing pass that prices from a quick parse, with an impatient search
+/// of fourteen candidates: what no level does, read back.
+#[test]
+fn seeded_pricing_reads_back() {
+    let guessed = Rar50Settings::for_level(5)
+        .unwrap()
+        .with_match_candidates(14)
+        .with_nice_match_length(128)
+        .with_parse_passes(1)
+        .with_short_matches(false)
+        .with_tree_impatience(1);
+    let seeded = guessed.with_seeded_pricing(true);
+    assert!(seeded.seeded_pricing() && !guessed.seeded_pricing());
+    for solid in [false, true] {
+        let bytes = with_settings(ArchiveVersion::Rar50, solid, seeded);
+        assert!(bytes != with_settings(ArchiveVersion::Rar50, solid, guessed));
+        read_back(bytes);
+        // More passes start from a walk of their own.
+        let two = |settings: Rar50Settings| {
+            with_settings(ArchiveVersion::Rar50, solid, settings.with_parse_passes(2))
+        };
+        assert!(two(seeded) == two(guessed));
+    }
+}
+
 /// What this fork adds to a level's settings is a knob no level of the
 /// ladder turns on, so the ladder writes what upstream's writes.
 #[test]
@@ -279,6 +305,7 @@ fn no_level_turns_on_a_fork_knob() {
         let settings = Rar50Settings::for_level(level).unwrap();
         assert_eq!(settings.screening(), None, "level {level}");
         assert!(!settings.sparse_rows(), "level {level}");
+        assert!(!settings.seeded_pricing(), "level {level}");
         assert!(settings.short_matches(), "level {level}");
         assert!(!settings.long_chains(), "level {level}");
         assert_eq!(settings.whole_member_shortest_path(), None, "level {level}");

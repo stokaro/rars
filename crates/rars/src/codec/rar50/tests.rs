@@ -3559,6 +3559,45 @@ fn the_optimal_parse_round_trips() {
     }
 }
 
+/// One pass priced from a quick parse packs words smaller than one at guessed
+/// prices, on its own and with a filter's record ahead of the block, and
+/// decodes.
+#[test]
+fn a_seeded_pricing_pass_packs_smaller_than_a_guessing_one() {
+    let data = wordy_text(3 * LZ_BLOCK_SIZE + 1000);
+    let guessed = EncodeOptions::new(12)
+        .with_optimal_parse(true)
+        .with_nice_match_length(128)
+        .with_tree_impatience(1)
+        .with_parse_passes(1);
+    let seeded = guessed.with_seeded_pricing(true);
+    let filter = crate::FilterSpec::whole(crate::FilterKind::Delta { channels: 1 });
+    for filters in [&[][..], &[filter]] {
+        let pack = |options: EncodeOptions| {
+            let mut encoder = Unpack50Encoder::with_options(options);
+            if filters.is_empty() {
+                encoder.encode_member(&data, 0).unwrap()
+            } else {
+                encoder
+                    .encode_member_with_filters(&data, 0, filters)
+                    .unwrap()
+            }
+        };
+        let (seeded, guessed) = (pack(seeded), pack(guessed));
+        assert!(
+            seeded.len() < guessed.len(),
+            "seeded {} bytes, guessed {}, {} filters",
+            seeded.len(),
+            guessed.len(),
+            filters.len()
+        );
+        let decoded = Unpack50Decoder::new()
+            .decode_member(&seeded, 0, data.len(), false, DecodeMode::Lz)
+            .unwrap();
+        assert!(decoded == data, "{} filters", filters.len());
+    }
+}
+
 #[test]
 fn optimal_parse_with_matching_disabled_emits_literals() {
     let data = b"ABABABAB";

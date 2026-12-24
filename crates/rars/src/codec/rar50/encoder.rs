@@ -29,7 +29,7 @@ mod short_matches;
 #[cfg(test)]
 mod test_support;
 use long_chains::LongChainFinder;
-use seed::seed_tokens;
+use seed::{seed_lengths, seed_tokens};
 pub(crate) use shared_tree::{
     ample_shared_matches, code_runs_on_shared_tree, least_shared_matches, shared_tree_bytes,
     TreeRun,
@@ -541,6 +541,12 @@ pub struct EncodeOptions {
     /// With more than one, the first is a quick walk that only gives the
     /// second code lengths to price with.
     pub parse_passes: usize,
+    /// Give the only pass of an optimal parse with one the code lengths of a
+    /// quick parse to price with, rather than a guess. It gets most of what a
+    /// second pass gains, and does without what repricing holds: the walk's
+    /// tokens, and the index that measures long matches on. A parse with more
+    /// passes ignores it.
+    pub seeded_pricing: bool,
     /// Parse greedily: take the best match at each position, searching only
     /// the remembered distances and `max_match_candidates` chain positions,
     /// without looking ahead. The fastest parse there is. Lazy matching and
@@ -644,6 +650,7 @@ impl EncodeOptions {
             optimal_parse: false,
             nice_match_length: NICE_MATCH_LENGTH,
             parse_passes: OPTIMAL_PARSE_PASSES,
+            seeded_pricing: false,
             greedy: false,
             sparse_rows: false,
             short_matches: true,
@@ -748,6 +755,11 @@ impl EncodeOptions {
 
     pub const fn with_parse_passes(mut self, passes: usize) -> Self {
         self.parse_passes = passes;
+        self
+    }
+
+    pub const fn with_seeded_pricing(mut self, enabled: bool) -> Self {
+        self.seeded_pricing = enabled;
         self
     }
 
@@ -4788,13 +4800,25 @@ fn encode_single_pass_block(
         allowance,
     } = *coding;
     let span = block.len();
+    let seed = seed_lengths(
+        combined,
+        block.clone(),
+        options,
+        &matches,
+        NO_RECORDS,
+        distance_size,
+        allowance,
+    )?;
+    let prices = seed.as_ref().map(|lengths| TokenPrices {
+        lengths: lengths.slices(),
+    });
     let mut tokens = Buffer::new(allowance);
     price_optimal_tokens::<PackedToken, true>(
         combined,
         block,
         options,
         distance_size,
-        None,
+        prices.as_ref(),
         matches,
         &mut OptimalWorkspace::new(allowance),
         &mut tokens,
@@ -5218,16 +5242,29 @@ fn optimal_tokens_for_matches<'a>(
     };
     // The prices come from the Huffman tables, and the tables come from
     // the parse. Each pass prices against what the pass before produced, and
-    // the first only has to give the next one tables. A lone one has to guess.
+    // the first only has to give the next one tables. A lone one has to guess,
+    // unless a quick parse is to give it some.
     if passes > 1 {
         seed_tokens(combined, block.clone(), options, matches, tokens)?;
     } else {
+        let seed = seed_lengths(
+            combined,
+            block.clone(),
+            options,
+            matches,
+            initial_filters,
+            distance_size,
+            allowance,
+        )?;
+        let prices = seed.as_ref().map(|lengths| TokenPrices {
+            lengths: lengths.slices(),
+        });
         price_optimal_tokens::<EncodeToken, false>(
             combined,
             block.clone(),
             options,
             distance_size,
-            None,
+            prices.as_ref(),
             matches,
             workspace,
             tokens,

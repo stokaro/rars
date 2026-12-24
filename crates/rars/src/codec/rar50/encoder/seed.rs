@@ -102,3 +102,85 @@ pub(super) fn seed_tokens(
     }
     Ok(())
 }
+
+/// How far back the quick parse takes a match of four bytes. Coding a new
+/// distance past it costs more than the four bytes save.
+const FOUR_REACH: usize = 0x8000;
+
+/// The code lengths of a quick lazy parse of the block, for a lone pass to
+/// price with where [`EncodeOptions::seeded_pricing`] asks for them. `None`
+/// where it does not, or where there is no match to choose.
+///
+/// The parse counts its tokens and keeps none, and reads only the block's own
+/// matches, so it holds a few KiB and gives the same lengths on any thread.
+///
+/// It is not [`seed_tokens`]' walk, which holds on to the last distance for
+/// the passes after it to go on from. A lone pass priced with that one's code
+/// lengths packs source trees and solid source code larger, by three
+/// hundredths of a percent.
+pub(super) fn seed_lengths(
+    combined: &[u8],
+    block: Range<usize>,
+    options: EncodeOptions,
+    matches: &BlockMatches,
+    filters: &[EncodeFilter],
+    distance_size: usize,
+    allowance: &Allowance,
+) -> Result<Option<OwnedLengths>> {
+    if !options.seeded_pricing || matches.runs.is_empty() {
+        return Ok(None);
+    }
+    let tokens = quick_tokens(combined, block, options, matches);
+    let (lengths, _) = stream_lengths_and_bits(tokens, filters, distance_size, allowance)?;
+    Ok(Some(lengths))
+}
+
+/// At each position the longest a remembered distance reaches, if that is
+/// within a byte of the longest match collected; otherwise the collected
+/// match, unless the next position's is more than a byte longer; otherwise a
+/// literal.
+fn quick_tokens<'a>(
+    combined: &'a [u8],
+    block: Range<usize>,
+    options: EncodeOptions,
+    matches: &'a BlockMatches,
+) -> impl Iterator<Item = EncodeToken> + 'a {
+    let Range { start, end } = block;
+    let room = move |pos: usize| (end - pos).min(MAX_ENCODER_MATCH_LENGTH);
+    let collected = move |pos: usize| {
+        let index = pos - start;
+        let runs = matches.starts[index] as usize..matches.starts[index + 1] as usize;
+        matches.runs[runs]
+            .last()
+            .map(|&(length, distance)| ((length as usize).min(room(pos)), distance as usize))
+            .filter(|&(length, distance)| length >= 4 + usize::from(distance > FOUR_REACH))
+    };
+    let mut state = EncoderMatchState::default();
+    let mut pos = start;
+    std::iter::from_fn(move || {
+        if pos >= end {
+            return None;
+        }
+        let at = pos;
+        let max_distance = at.min(options.max_match_distance);
+        let fresh = collected(at);
+        let repeat = (room(at) >= 4)
+            .then(|| longest_repeat(combined, at, &state, max_distance, room(at)))
+            .flatten()
+            .filter(|&(length, _)| {
+                length >= 2 && length + 1 >= fresh.map_or(0, |(longest, _)| longest)
+            });
+        let taken = repeat.or_else(|| {
+            // A position with a match is not the block's last.
+            fresh
+                .filter(|&(length, _)| collected(at + 1).is_none_or(|(next, _)| next <= length + 1))
+        });
+        let Some((length, distance)) = taken else {
+            pos += 1;
+            return Some(EncodeToken::Literal(combined[at]));
+        };
+        state.remember(length, distance);
+        pos += length;
+        Some(EncodeToken::Match { length, distance })
+    })
+}
