@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-package_files=$(cargo package -p rars --list)
+package_files=$(cargo package -p arcforge-rars --list)
 if grep -E '(^|/)SFXSRC[.]EXE$|^benches/' <<< "$package_files"; then
     echo 'Unexpected files in the rars crate package' >&2
     exit 1

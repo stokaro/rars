@@ -39,6 +39,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 
 [[package]]
+name = "arcforge-rars"
+version = "0.13.6+arcforge"
+dependencies = [
+ "aes",
+ "aho-corasick",
+ "blake2s_simd",
+ "chardetng",
+ "chrono",
+ "crc32fast",
+ "encoding_rs",
+ "getrandom 0.4.4",
+ "hmac",
+ "libc",
+ "memchr",
+ "memmap2",
+ "rayon",
+ "rustix",
+ "sha1",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -498,34 +521,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
-name = "rars"
-version = "0.13.6"
-dependencies = [
- "aes",
- "aho-corasick",
- "blake2s_simd",
- "chardetng",
- "chrono",
- "crc32fast",
- "encoding_rs",
- "getrandom 0.4.4",
- "hmac",
- "libc",
- "memchr",
- "memmap2",
- "rayon",
- "rustix",
- "sha1",
- "sha2",
- "zeroize",
-]
-
-[[package]]
 name = "rars-fuzz"
 version = "0.0.0"
 dependencies = [
+ "arcforge-rars",
  "libfuzzer-sys",
- "rars",
 ]
 
 [[package]]

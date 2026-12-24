@@ -71,8 +71,8 @@ jobs:
       # does without rars; the other compares a path with its separator.
       - name: Library tests
         run: >-
-          cargo test -p rars --all-features --locked --no-fail-fast --profile fast-test --
+          cargo test -p arcforge-rars --all-features --locked --no-fail-fast --profile fast-test --
           ${{ runner.os == 'Windows' && '--skip a_windows_link_where_a_member_goes_is_replaced_not_followed
           --skip going_back_to_the_first_volume_needs_every_name_between' || '' }}
       - name: Library documentation tests
-        run: cargo test -p rars --all-features --locked --doc
+        run: cargo test -p arcforge-rars --all-features --locked --doc

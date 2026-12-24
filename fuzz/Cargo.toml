@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-rars = { path = "../crates/rars" }
+rars = { package = "arcforge-rars", path = "../crates/rars" }
 
 [[bin]]
 name = "archive_parse"

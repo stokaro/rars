@@ -284,7 +284,7 @@ jobs:
       # The NEON kernels, and AES-CBC, which decrypts in another order than on x86.
       - name: Test the library's ARM code
         run: |
-          cargo test -p rars --lib --locked -- simd:: blake2sp crypto::
+          cargo test -p arcforge-rars --lib --locked -- simd:: blake2sp crypto::
       - name: Test the CLI
         run: cargo test -p rars-cli --locked
 
@@ -334,7 +334,7 @@ jobs:
           cargo check --locked --manifest-path scripts/reader-consumer/Cargo.toml --target '${{ matrix.target }}'
           cargo check --locked --manifest-path scripts/reader-consumer/Cargo.toml --target '${{ matrix.target }}' --features encryption
       - name: Check full library
-        run: cargo check -p rars --lib --locked --target '${{ matrix.target }}'
+        run: cargo check -p arcforge-rars --lib --locked --target '${{ matrix.target }}'
 
   portable-atomics:
     name: Library and CLI without 64-bit atomics
@@ -354,7 +354,7 @@ jobs:
       # fallback, without needing an emulator to run them. Benches are left
       # out: criterion is only a dev-dependency where 64-bit atomics exist.
       - name: Check library, CLI and tests
-        run: cargo check -p rars -p rars-cli --lib --bins --tests --locked --target powerpc-unknown-linux-gnu
+        run: cargo check -p arcforge-rars -p rars-cli --lib --bins --tests --locked --target powerpc-unknown-linux-gnu
 
   # Every optional-feature combination of the library, without workspace
   # feature unification. Running the unit tests is most of each set's time, so
@@ -419,7 +419,7 @@ jobs:
       # frame there that optimisation would hide, so it alone runs unoptimised.
       - name: Code a solid PPMd chain on a 1 MiB stack unoptimised
         if: matrix.stack
-        run: cargo test -p rars --locked --lib --no-default-features --features write a_solid_ppmd_chain_codes_on_a_1_mib_stack
+        run: cargo test -p arcforge-rars --locked --lib --no-default-features --features write a_solid_ppmd_chain_codes_on_a_1_mib_stack
       - name: Check encoder memory bounds without workspace feature unification
         if: matrix.memory != ''
         env:
@@ -427,5 +427,5 @@ jobs:
         run: |
           set -euo pipefail
           for features in $SETS; do
-            cargo test -p rars --locked --profile fast-test --no-default-features --features "$features" --test encoder_memory_regression
+            cargo test -p arcforge-rars --locked --profile fast-test --no-default-features --features "$features" --test encoder_memory_regression
           done

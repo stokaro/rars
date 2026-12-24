@@ -11,7 +11,7 @@
 //! `unrar` tests instead.
 //!
 //! Regenerate after an intentional format change with:
-//! `RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration rar50_golden::`
+//! `RARS_BLESS_GOLDEN=1 cargo test -p arcforge-rars --test integration rar50_golden::`
 //! Producer records include the library version, so a version bump also requires
 //! regenerating these fixtures (including their recovery parity). The release
 //! hook does this automatically for rars version bumps.

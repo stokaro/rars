@@ -174,6 +174,8 @@ fn every_test_kept_out_of_pull_requests_exists() {
         let mut path: Vec<_> = test.split("::").collect();
         let name = path.pop().unwrap();
         let (package, target) = binary.split_once("::").unwrap_or((binary, ""));
+        // ArcForge's package name for the library in `crates/rars`.
+        let package = package.strip_prefix("arcforge-").unwrap_or(package);
         let package = repo.join("crates").join(package);
         // A library module's file can be named by a `#[path]`, so any will do.
         let source = match target {

@@ -28,7 +28,7 @@ unimplemented = "warn"
 
 [dependencies]
 js-sys.workspace = true
-rars_rs = { package = "rars", version = "0.13.6", path = "../rars" }
+rars_rs = { package = "arcforge-rars", version = "0.13.6", path = "../rars" }
 wasm-bindgen.workspace = true
 
 # `getrandom` has no default source on `wasm32-unknown-unknown`, because a bare

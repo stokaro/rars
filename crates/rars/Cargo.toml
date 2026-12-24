@@ -1,14 +1,14 @@
 [package]
-name = "rars"
+name = "arcforge-rars"
 version = "0.13.6+arcforge"
-description = "High-level Rust API for reading, extracting, writing, and repairing RAR archives."
+description = "ArcForge's build of rars (bitplane/rars): read, extract, write and repair RAR archives"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-readme.workspace = true
+readme = "../../ARCFORGE.md"
 homepage.workspace = true
-repository.workspace = true
-documentation.workspace = true
+repository = "https://github.com/stokaro/rars"
+documentation = "https://docs.rs/arcforge-rars"
 keywords.workspace = true
 categories.workspace = true
 exclude = ["tests/fixtures/rar13/SFXSRC.EXE"]
@@ -16,6 +16,10 @@ exclude = ["tests/fixtures/rar13/SFXSRC.EXE"]
 # linked once. A new test file goes there as a module unless it needs a process
 # of its own, like the targets declared below.
 autotests = false
+
+# The code of ArcForge and of this workspace still says `rars`.
+[lib]
+name = "rars"
 
 [lints]
 workspace = true

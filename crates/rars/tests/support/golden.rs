@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// The command that regenerates the golden files of test module `module`.
 pub fn regenerate(module: &str) -> String {
-    format!("RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration {module}::")
+    format!("RARS_BLESS_GOLDEN=1 cargo test -p arcforge-rars --test integration {module}::")
 }
 
 /// The bytes on record as `name`, or `None` after recording `produced` there

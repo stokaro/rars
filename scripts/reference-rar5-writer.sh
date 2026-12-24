@@ -179,7 +179,7 @@ test_volumes "$tmpdir/encrypted-compressed-recovery-volume" -ppass
 rar t -ppass "$tmpdir/header-encrypted-recovery.rar"
 rar t -ppass "$tmpdir/header-encrypted-compressed-recovery.rar"
 
-cargo test -p rars --test integration \
+cargo test -p arcforge-rars --test integration \
   rar50_fixtures::reference_rar_accepts_rar50_acl_and_stream_file_service_records \
   -- --ignored --exact
 
