@@ -92,6 +92,9 @@ pub(super) struct MemberPlan {
     pub(super) execution: Execution,
     /// Whole-member workspace or one streaming job's workspace, never both.
     pub(super) workspace: u64,
+    /// Planned and coded with [`CompressPlan::by_shortest_path`], whole or
+    /// in runs, where its plan's lazy parse would take lazy runs.
+    pub(super) by_shortest_path: bool,
 }
 
 pub(super) enum ExecutionPlan {
@@ -101,6 +104,10 @@ pub(super) enum ExecutionPlan {
     Blocks {
         workspace: u64,
         run_filters: bool,
+        /// Whether the solid chain's members named for the shortest path are
+        /// coded by it, with [`CompressPlan::by_shortest_path`]: where the
+        /// budget holds their jobs.
+        by_shortest_path: bool,
     },
     IndependentMembers(Vec<MemberPlan>),
 }
@@ -115,9 +122,23 @@ impl ExecutionPlan {
         Self::with_resources(settings, sizes, &WriterResources::new(limit)).unwrap()
     }
 
+    #[cfg(test)]
     pub(super) fn with_resources(
         settings: &CompressPlan,
         sizes: impl ExactSizeIterator<Item = u64>,
+        resources: &WriterResources,
+    ) -> Result<Self> {
+        Self::choosing(settings, sizes, &|_| false, resources)
+    }
+
+    /// How each member of `sizes` is coded under `resources`. A member
+    /// `by_shortest_path` names, which the plan's lazy parse would code in
+    /// runs, is planned with [`CompressPlan::by_shortest_path`] instead: whole
+    /// where that fits the routing limit, in runs where it does not.
+    pub(super) fn choosing(
+        settings: &CompressPlan,
+        sizes: impl ExactSizeIterator<Item = u64>,
+        by_shortest_path: &dyn Fn(usize) -> bool,
         resources: &WriterResources,
     ) -> Result<Self> {
         // The default routing threshold stays at 256 MiB to preserve
@@ -130,32 +151,56 @@ impl ExecutionPlan {
         let whole_members = !settings.solid
             && (settings.filter_policy != FilterPolicy::None || settings.candidates.len() > 1);
         if !whole_members {
+            let members = sizes.len();
             // A solid job's window can span members; an independent one cannot.
             let largest = if settings.solid {
                 sizes.fold(0u64, u64::saturating_add)
             } else {
                 sizes.max().unwrap_or(0)
             };
-            let workspace = streaming_workspace(settings, true, largest);
             // A solid chain cannot search a member whole: its members code
             // against each other. It searches each run on its own instead, as
             // a member too large to search whole does, when that fits.
             let piece = largest.min(search_piece(settings.encode_options));
-            let run_filters = settings.solid
-                && settings.filter_policy == FilterPolicy::Auto
-                && whole_member_routing_workspace(piece, settings) <= limit;
-            let search = run_search_workspace(piece, settings);
-            return Ok(Self::Blocks {
-                workspace: if run_filters {
-                    workspace.max(search)
+            let routes =
+                |settings: &CompressPlan| whole_member_routing_workspace(piece, settings) <= limit;
+            let run_filters =
+                settings.solid && settings.filter_policy == FilterPolicy::Auto && routes(settings);
+            let required = |settings: &CompressPlan| {
+                let workspace = streaming_workspace(settings, true, largest);
+                if run_filters {
+                    workspace.max(run_search_workspace(piece, settings))
                 } else {
                     workspace
-                },
+                }
+            };
+            let own = required(settings);
+            // A solid chain codes the members `by_shortest_path` names in jobs
+            // of their own by the shortest path, where the budget holds those
+            // jobs beside the others and their runs choose filters as the
+            // others' do, and lazily with the rest where not.
+            let shortest = settings
+                .solid
+                .then(|| settings.by_shortest_path())
+                .flatten()
+                .filter(|_| (0..members).any(by_shortest_path))
+                .filter(|shortest| !run_filters || routes(shortest))
+                .map(|shortest| required(&shortest).max(own))
+                .filter(|&workspace| workspace <= resources.memory_limit());
+            return Ok(Self::Blocks {
+                workspace: shortest.unwrap_or(own),
                 run_filters,
+                by_shortest_path: shortest.is_some(),
             });
         }
+        let shortest = settings.by_shortest_path();
         Ok(Self::IndependentMembers(
-            (sizes.map(|size| {
+            (sizes.enumerate().map(|(index, size)| {
+                // Such a member takes lazy runs, whether it fits whole or not.
+                let chosen = (codes_alike_in_runs(settings, size) && by_shortest_path(index))
+                    .then_some(shortest.as_ref())
+                    .flatten();
+                let settings = chosen.unwrap_or(settings);
                 let required = whole_member_workspace(size, settings);
                 let routing = whole_member_routing_workspace(size, settings);
                 // A run's search is a piece of the member's, so it fits too.
@@ -187,9 +232,13 @@ impl ExecutionPlan {
                     return Ok(MemberPlan {
                         execution: Execution::WholeMember,
                         workspace: required,
+                        by_shortest_path: chosen.is_some(),
                     });
                 };
-                Ok(MemberPlan::in_runs(settings, size, fallback, limit))
+                Ok(MemberPlan {
+                    by_shortest_path: chosen.is_some(),
+                    ..MemberPlan::in_runs(settings, size, fallback, limit)
+                })
             }))
             .collect::<Result<Vec<_>>>()?,
         ))
@@ -252,6 +301,7 @@ impl MemberPlan {
             } else {
                 blocks
             },
+            by_shortest_path: false,
         }
     }
 }
@@ -407,6 +457,28 @@ impl CompressPlan {
     pub(super) fn block_coding<'a>(&self, allowance: &'a Allowance) -> BlockCoding<'a> {
         BlockCoding::new(self.algorithm_version, self.encode_options, allowance)
     }
+
+    /// This plan with its lazy parse handed to the shortest path it names
+    /// ([`EncodeOptions::shortest_path`]), or `None` when it names none.
+    pub(super) fn by_shortest_path(&self) -> Option<Self> {
+        let encode_options = self.encode_options.shortest_path()?;
+        let candidates = self
+            .candidates
+            .iter()
+            .map(|options| options.shortest_path())
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            algorithm_version: self.algorithm_version,
+            encode_options,
+            dictionary_size: self.dictionary_size,
+            block_size: self.block_size,
+            solid: self.solid,
+            method: self.method,
+            filter_policy: self.filter_policy.clone(),
+            candidates,
+            blake2sp: self.blake2sp,
+        })
+    }
 }
 
 /// Working memory a member needs to be filtered as a whole: the member, the
@@ -418,12 +490,25 @@ pub(super) fn whole_member_workspace(input_size: u64, plan: &CompressPlan) -> u6
     if input_size == 0 {
         return 0;
     }
-    lazy_member_workspace(input_size, plan).unwrap_or_else(|| {
-        let (reach, block) = whole_member_parse_extent(input_size, plan);
-        input_size
-            .saturating_mul(4)
-            .saturating_add(super::whole_member_tree_workspace(reach, block))
-    })
+    lazy_member_workspace(input_size, plan)
+        .unwrap_or_else(|| tree_member_workspace(input_size, plan))
+}
+
+/// What a member coded whole by shortest path is admitted for.
+fn tree_member_workspace(input_size: u64, plan: &CompressPlan) -> u64 {
+    let (reach, block) = whole_member_parse_extent(input_size, plan);
+    input_size
+        .saturating_mul(4)
+        .saturating_add(super::whole_member_tree_workspace(reach, block))
+}
+
+/// Whether a lazy setting the plan codes a whole member `input` bytes long
+/// with can hand it to the shortest path, which only its bytes decide
+/// ([`EncodeOptions::for_whole_member`]).
+fn may_parse_by_shortest_path(input: u64, plan: &CompressPlan) -> bool {
+    std::iter::once(plan.encode_options)
+        .chain(plan.candidates.iter().copied())
+        .any(|options| options.may_parse_by_shortest_path(input))
 }
 
 /// What a run's filter search is charged as a member of its own. It is also
@@ -439,18 +524,25 @@ fn run_search_workspace(piece: u64, plan: &CompressPlan) -> u64 {
 }
 
 /// The most a lazy candidate holds coding `input` whole, or `None` when any
-/// candidate parses by shortest path.
+/// candidate parses by shortest path. A candidate that can hand the member
+/// to the shortest path is charged for that too.
 fn lazy_member_workspace(input: u64, plan: &CompressPlan) -> Option<u64> {
     (!plan.encode_options.optimal_parse
         && plan.candidates.iter().all(|options| !options.optimal_parse))
     .then(|| {
-        plan.candidates
+        let lazy = plan
+            .candidates
             .iter()
             .copied()
             .chain(std::iter::once(plan.encode_options))
             .map(|options| lazy_whole_member_workspace(input, options))
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if may_parse_by_shortest_path(input, plan) {
+            lazy.max(tree_member_workspace(input, plan))
+        } else {
+            lazy
+        }
     })
 }
 
@@ -467,12 +559,13 @@ fn lazy_whole_member_workspace(input: u64, options: EncodeOptions) -> u64 {
 /// Routing is part of the archive's encoding plan, so it uses a fixed estimate,
 /// kept apart from the [`whole_member_workspace`] a member is admitted for so
 /// that what a member is charged never moves it between paths.
-fn whole_member_routing_workspace(input_size: u64, plan: &CompressPlan) -> u64 {
+pub(super) fn whole_member_routing_workspace(input_size: u64, plan: &CompressPlan) -> u64 {
     if input_size == 0 {
         return 0;
     }
     let optimal = plan.encode_options.optimal_parse
-        || plan.candidates.iter().any(|options| options.optimal_parse);
+        || plan.candidates.iter().any(|options| options.optimal_parse)
+        || may_parse_by_shortest_path(input_size, plan);
     let (reach, block) = whole_member_parse_extent(input_size, plan);
     // Input, transformed input and competing packed outputs stay live alongside
     // the finder and the per-block token/parse workspace, not instead of them.
@@ -815,5 +908,117 @@ mod tests {
         }
         let custom = ExecutionPlan::new(&settings, [size].into_iter(), required);
         assert_eq!(custom.members()[0].execution, Execution::WholeMember);
+    }
+
+    /// A whole member level 3 can hand to the shortest path is charged and
+    /// routed for that parse as well as the lazy one, since only its bytes
+    /// decide which it takes; a member too short or too long for it, for the
+    /// lazy parse alone. A member as long as it can be still routes whole.
+    #[test]
+    fn level_three_charges_a_member_for_the_parses_it_can_take() {
+        const MIB: u64 = 1024 * 1024;
+        let dictionary = 4 * MIB;
+        let options = super::super::Rar50Settings::lazy_over_long_chains()
+            .encode_options(dictionary)
+            .unwrap();
+        let with = |encode_options: EncodeOptions| CompressPlan {
+            encode_options,
+            dictionary_size: dictionary,
+            candidates: vec![encode_options],
+            ..settings()
+        };
+        let plan = with(options);
+        let lazy = with(options.with_whole_member_shortest_path(None));
+        let shortest = with(
+            options
+                .with_optimal_parse(true)
+                .with_long_chains(false)
+                .with_nice_match_length(32)
+                .with_lazy_lookahead(2)
+                .with_whole_member_shortest_path(None),
+        );
+        for size in [2049, 64 * 1024, 4 * MIB] {
+            let both =
+                whole_member_workspace(size, &lazy).max(whole_member_workspace(size, &shortest));
+            assert_eq!(whole_member_workspace(size, &plan), both, "{size}");
+            assert!(both > whole_member_workspace(size, &lazy), "{size}");
+            assert_eq!(
+                whole_member_routing_workspace(size, &plan),
+                whole_member_routing_workspace(size, &shortest),
+                "{size}"
+            );
+        }
+        for size in [2048, 4 * MIB + 1] {
+            assert_eq!(
+                whole_member_workspace(size, &plan),
+                whole_member_workspace(size, &lazy),
+                "{size}"
+            );
+            assert_eq!(
+                whole_member_routing_workspace(size, &plan),
+                whole_member_routing_workspace(size, &lazy),
+                "{size}"
+            );
+        }
+        let resources = WriterResources::default();
+        let routed =
+            ExecutionPlan::with_resources(&plan, [4 * MIB].into_iter(), &resources).unwrap();
+        assert_eq!(routed.members()[0].execution, Execution::WholeMember);
+        assert!(shortest.encode_options == plan.by_shortest_path().unwrap().encode_options);
+    }
+
+    /// A level-3 member longer than one filter search takes its lazy runs,
+    /// unless it is chosen for the shortest path: then it is planned as the
+    /// shortest path's plan plans it, whole where that fits and in runs
+    /// where it does not.
+    #[test]
+    fn level_three_plans_a_chosen_member_by_shortest_path() {
+        const MIB: u64 = 1024 * 1024;
+        let dictionary = 4 * MIB;
+        let options = super::super::Rar50Settings::lazy_over_long_chains()
+            .encode_options(dictionary)
+            .unwrap();
+        let plan = CompressPlan {
+            encode_options: options,
+            dictionary_size: dictionary,
+            candidates: vec![options],
+            ..settings()
+        };
+        let shortest = plan.by_shortest_path().unwrap();
+        assert!(shortest.encode_options.optimal_parse);
+        let resources = WriterResources::default();
+        let search = filter_search_bytes() as u64;
+        // Just past one search a member fits whole by shortest path; at
+        // 8 MiB it does not, and takes its runs, as the shortest path codes
+        // both. At 64 MiB the lazy parse does not fit whole either.
+        for (size, whole) in [(search + 1, true), (8 * MIB, false), (64 * MIB, false)] {
+            let members = ExecutionPlan::choosing(
+                &plan,
+                [size, size].into_iter(),
+                &|index| index == 1,
+                &resources,
+            )
+            .unwrap()
+            .members()
+            .to_vec();
+            let lazily = ExecutionPlan::with_resources(&plan, [size].into_iter(), &resources)
+                .unwrap()
+                .members()[0];
+            assert!(matches!(lazily.execution, Execution::Blocks { .. }));
+            assert_eq!(members[0].execution, lazily.execution, "{size}");
+            assert!(!members[0].by_shortest_path);
+            let alone = ExecutionPlan::with_resources(&shortest, [size].into_iter(), &resources)
+                .unwrap()
+                .members()[0];
+            assert!(members[1].by_shortest_path, "{size}");
+            assert_eq!(members[1].execution, alone.execution, "{size}");
+            assert_eq!(members[1].workspace, alone.workspace, "{size}");
+            assert_eq!(alone.execution == Execution::WholeMember, whole, "{size}");
+        }
+        // A member no longer than one search is the codec's to choose for.
+        let short =
+            ExecutionPlan::choosing(&plan, [search].into_iter(), &|_| true, &resources).unwrap();
+        assert!(!short.members()[0].by_shortest_path);
+        assert_eq!(short.members()[0].execution, Execution::WholeMember);
     }
 }

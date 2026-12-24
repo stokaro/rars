@@ -6,7 +6,7 @@ use super::super::noise::{self, NoiseScan};
 use super::lanes::{Lanes8, RecentDistances};
 use super::*;
 use crate::codec::bit_writer;
-use crate::codec::byte_stats::byte_counts;
+use crate::codec::byte_stats::{byte_counts, counts_entropy};
 use crate::codec::chain_links::ChainLinks;
 use crate::codec::huffman::{level_tokens_against, CodeTable, LevelToken};
 use crate::codec::lazy_parse::{self, MatchCandidate};
@@ -39,6 +39,25 @@ use short_matches::{ShortMatches, ShortSearch};
 pub(crate) use test_support::*;
 
 const MAX_ENCODER_MATCH_OFFSET: usize = DEFAULT_DICTIONARY_SIZE;
+
+/// The lengths of a whole member the lazy parse over long chains may hand to
+/// the shortest path ([`EncodeOptions::whole_member_shortest_path`]). The
+/// writer chooses for a longer member at level 3 before it codes it, in lazy
+/// runs or by shortest path, so this choice does not reach it.
+const SHORTEST_PATH_LENGTHS: std::ops::RangeInclusive<usize> = 2 * 1024 + 1..=4 * 1024 * 1024;
+
+/// The longest whole member of machine code the lazy parse keeps. On x86
+/// code its chains grow with the member and the parse waits on memory, more
+/// so with members coded side by side, until the shortest path is quicker.
+const LAZY_MACHINE_CODE_BYTES: usize = 128 * 1024;
+
+/// The order-0 entropy, in bits a byte, below which a member reads as text
+/// to [`EncodeOptions::for_whole_member`]. Source code, prose, word lists,
+/// hex dumps and tables of numbers measure 2.5 to 5.5; x86 code 6.5 and
+/// more from 2 KiB up. It is the crate's usual floating-point entropy, which
+/// compares the same on every platform unless a member's entropy lies within
+/// rounding of six bits.
+const TEXT_ENTROPY_BITS: f64 = 6.0;
 
 const MAX_ENCODER_MATCH_LENGTH: usize = 4096;
 
@@ -544,6 +563,12 @@ pub struct EncodeOptions {
     /// candidates where the four-byte ones need many. Greedy parsing and the
     /// optimal parse ignore it.
     pub long_chains: bool,
+    /// With `long_chains`, parse a whole member longer than 2 KiB and no
+    /// longer than 4 MiB by shortest path instead, with these settings,
+    /// unless it is machine code of 128 KiB or less (see
+    /// [`EncodeOptions::for_whole_member`]). `None` parses every member
+    /// lazily.
+    pub whole_member_shortest_path: Option<ShortestPath>,
     /// What the writer measures with where it does not code with this parse:
     /// the filter search and the probe that decides whether a member is
     /// stored. `None` measures as rars's levels do.
@@ -586,6 +611,16 @@ pub struct Rar50Screening {
     pub probe_parse_passes: usize,
 }
 
+/// What a lazy parse over long chains sets differently from the shortest
+/// path it stands in for ([`EncodeOptions::shortest_path`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortestPath {
+    /// Where a search stops.
+    pub nice_match_length: usize,
+    /// The lookahead of the lazy parse that screens filters for it.
+    pub lazy_lookahead: usize,
+}
+
 impl EncodeOptions {
     pub const fn new(max_match_candidates: usize) -> Self {
         Self {
@@ -599,7 +634,64 @@ impl EncodeOptions {
             greedy: false,
             tree_impatience: 0,
             long_chains: false,
+            whole_member_shortest_path: None,
             screening: None,
+        }
+    }
+
+    pub const fn with_whole_member_shortest_path(mut self, path: Option<ShortestPath>) -> Self {
+        self.whole_member_shortest_path = path;
+        self
+    }
+
+    /// The shortest-path parse [`Self::whole_member_shortest_path`] names, or
+    /// `None` when this lazy parse names none.
+    pub(crate) fn shortest_path(self) -> Option<Self> {
+        let path = self.whole_member_shortest_path?;
+        self.walks_long_chains().then(|| {
+            self.with_optimal_parse(true)
+                .with_long_chains(false)
+                .with_nice_match_length(path.nice_match_length)
+                .with_lazy_lookahead(path.lazy_lookahead)
+                .with_whole_member_shortest_path(None)
+        })
+    }
+
+    /// Whether a whole member `len` bytes long can be parsed by shortest path
+    /// in place of this lazy parse, as [`Self::for_whole_member`] decides by
+    /// its bytes. Its workspace is charged for both parses.
+    pub(crate) fn may_parse_by_shortest_path(&self, len: u64) -> bool {
+        self.shortest_path().is_some()
+            && usize::try_from(len).is_ok_and(|len| SHORTEST_PATH_LENGTHS.contains(&len))
+    }
+
+    /// The options a whole member, coded with no history, is coded with:
+    /// these, or the shortest-path parse
+    /// [`Self::whole_member_shortest_path`] names.
+    ///
+    /// The lazy parse over long chains packs text of these lengths larger
+    /// than the shortest path does: 0.5 to 3.6 percent on word text,
+    /// dictionary words and prose from 4 to 64 KiB, and 0.2 to 0.8 percent
+    /// on source code from 8 KiB to 4 MiB. It packs text of 2 KiB and less
+    /// and machine code at any length smaller, but on machine code past
+    /// [`LAZY_MACHINE_CODE_BYTES`] it is the slower parse. So a member of
+    /// these lengths keeps the lazy parse only when it is machine code no
+    /// longer than that. Either way the choice is made once for the member,
+    /// by its length and its bytes, whatever path or thread codes it.
+    pub(crate) fn for_whole_member(self, data: &[u8]) -> Self {
+        if !self.may_parse_by_shortest_path(data.len() as u64) {
+            return self;
+        }
+        let Some(shortest) = self.shortest_path() else {
+            return self;
+        };
+        if data.len() > LAZY_MACHINE_CODE_BYTES
+            || counts_entropy(&byte_counts(data)) < TEXT_ENTROPY_BITS
+        {
+            shortest
+        } else {
+            // Decided: a caller that asks again need not count the bytes.
+            self.with_whole_member_shortest_path(None)
         }
     }
 
@@ -1419,9 +1511,10 @@ fn encode_lz_member_inner(
     options: EncodeOptions,
     progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Vec<u8>> {
-    encode_member_with_allowance(
+    encode_member_after(
         data,
         history,
+        None,
         &BlockCoding::new(algorithm_version, options, &Allowance::default()),
         progress,
     )
@@ -1447,6 +1540,15 @@ fn encode_member_after(
     coding: &BlockCoding<'_>,
     progress: Option<&mut dyn FnMut(usize) -> bool>,
 ) -> Result<Buffer<u8>> {
+    // A member after the first codes against the ones before it.
+    let coding = &BlockCoding {
+        options: if history.is_empty() {
+            coding.options.for_whole_member(data)
+        } else {
+            coding.options
+        },
+        ..*coding
+    };
     match filters {
         None => encode_member_with_allowance(data, history, coding, progress),
         Some(filters) if data.len() > LZ_BLOCK_SIZE => {

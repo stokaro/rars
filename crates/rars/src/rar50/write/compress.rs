@@ -42,7 +42,7 @@ use crate::streaming::Spool;
 use crate::MemberCoding;
 use crate::{EntrySource, Error, Result, WriterResources};
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Compression work and member lifecycle, independent of presentation.
@@ -1244,6 +1244,90 @@ pub(super) fn probe_options(
     }
 }
 
+/// Which members longer than one filter search to code by the shortest path
+/// the plan's lazy parse names ([`CompressPlan::by_shortest_path`]), read
+/// from samples of each: those that do not read as text. Empty when the plan
+/// names no shortest path.
+///
+/// The lazy parse codes such a member in runs, each seeded with the
+/// dictionary before it. On text that is the faster path by far. On
+/// executables and libraries the lazy parse is little cheaper than the
+/// shortest path, and the seeding costs about as much again. A solid chain
+/// codes its members lazily against the history before them, in runs as
+/// well, and the same holds, so it codes such members by shortest path too,
+/// in jobs of their own ([`ShortestJobs`]).
+///
+/// Only a member the plan would code in lazy runs is read, and only from a
+/// source that can be opened ahead of its turn.
+fn members_by_shortest_path(
+    sources: &[EntrySource],
+    integrity: &[Integrity],
+    plan: &CompressPlan,
+    resources: &WriterResources,
+    advance: &dyn CompressionProgress,
+    error_context: &(dyn Fn(usize, Error) -> Error + Sync),
+) -> Result<Vec<bool>> {
+    // An independent member is planned on its own only under automatic
+    // filters; under the others it goes the way of a solid chain's, in runs
+    // that take the lazy parse alike.
+    if (!plan.solid && plan.filter_policy != FilterPolicy::Auto)
+        || plan.by_shortest_path().is_none()
+    {
+        return Ok(Vec::new());
+    }
+    let search = super::plan::filter_search_bytes() as u64;
+    let mut kept = Vec::with_capacity(sources.len());
+    for (index, (source, &(size, ..))) in sources.iter().zip(integrity).enumerate() {
+        if size <= search || source.max_preparation_window() != usize::MAX {
+            kept.push(false);
+            continue;
+        }
+        if advance.is_cancelled() || resources.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let text = (|| -> Result<bool> { samples_read_as_text(&mut *source.open()?, size) })()
+            .map_err(|error| error_context(index, error))?;
+        kept.push(!text);
+    }
+    Ok(kept)
+}
+
+/// Whether the bytes of a member `len` bytes long read as text
+/// ([`crate::codec::byte_stats::reads_as_text`]): every fourth of its probe
+/// samples ([`crate::incompressible::sample_ranges`]), four of them a quarter
+/// of the member apart, or all of it when it is too short to sample. Machine
+/// code and text differ by far more than four samples can miss.
+fn samples_read_as_text(reader: &mut (impl Read + Seek + ?Sized), len: u64) -> Result<bool> {
+    let mut counts = [0u32; 256];
+    let mut sample = Vec::new();
+    let mut count = |range: std::ops::Range<u64>| -> Result<()> {
+        sample.resize((range.end - range.start) as usize, 0);
+        reader.seek(SeekFrom::Start(range.start))?;
+        reader
+            .read_exact(&mut sample)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::UnexpectedEof => {
+                    Error::SourceChanged("entry source size changed while compressing")
+                }
+                _ => error.into(),
+            })?;
+        let sampled = crate::codec::byte_stats::byte_counts(&sample);
+        for (total, add) in counts.iter_mut().zip(sampled) {
+            *total = total.saturating_add(add);
+        }
+        Ok(())
+    };
+    match crate::incompressible::sample_ranges(len) {
+        Some(ranges) => {
+            for range in ranges.step_by(4) {
+                count(range)?;
+            }
+        }
+        None => count(0..len)?,
+    }
+    Ok(crate::codec::byte_stats::reads_as_text(&counts))
+}
+
 fn compress_members_as_planned(
     sources: &[EntrySource],
     coding: &Coding<'_>,
@@ -1252,6 +1336,7 @@ fn compress_members_as_planned(
     let Coding {
         plan,
         resources,
+        advance,
         error_context,
         straight,
         stored_hashed_later,
@@ -1270,8 +1355,14 @@ fn compress_members_as_planned(
     // stream, and libarchive refuses one marked before that.
     let first_with_data = integrity.iter().position(|entry| entry.0 > 0);
     let continues = |index: usize| plan.solid && first_with_data.is_some_and(|first| index > first);
-    let mut execution =
-        ExecutionPlan::with_resources(plan, integrity.iter().map(|entry| entry.0), resources)?;
+    let by_shortest_path =
+        members_by_shortest_path(sources, &integrity, plan, resources, advance, error_context)?;
+    let mut execution = ExecutionPlan::choosing(
+        plan,
+        integrity.iter().map(|entry| entry.0),
+        &|index| by_shortest_path.get(index).copied().unwrap_or(false),
+        resources,
+    )?;
     for (index, &(input_size, ..)) in integrity.iter().enumerate() {
         if straight(index, input_size) {
             execution.in_place(plan, index, input_size, resources);
@@ -1321,12 +1412,14 @@ fn compress_members_as_planned(
         ExecutionPlan::Blocks {
             workspace,
             run_filters,
+            by_shortest_path: chosen,
         } => compress_streaming_members(
             sources,
             &integrity,
             coding,
             run_filters,
             workspace,
+            if chosen { &by_shortest_path } else { &[] },
             &mut |index, packing| {
                 let input_size = integrity[index].0;
                 let handed = settle(packing, input_size, continues(index), &store);
@@ -1496,6 +1589,7 @@ fn compress_streaming_members(
     coding: &Coding<'_>,
     run_filters: bool,
     required: u64,
+    by_shortest_path: &[bool],
     consume: &mut ConsumePacked<'_>,
 ) -> Result<()> {
     let Coding {
@@ -1509,23 +1603,33 @@ fn compress_streaming_members(
             .acquire_cancellable(required, plan.dictionary_size, &|| advance.is_cancelled())?;
         unreachable!("oversized workspace acquisition must fail");
     }
-    let batch_capacity = runs_per_wave(
-        plan,
-        integrity
-            .iter()
-            .fold(0u64, |total, &(size, ..)| total.saturating_add(size)),
-        crate::parallel::threads(),
-    );
+    let total = integrity
+        .iter()
+        .fold(0u64, |total, &(size, ..)| total.saturating_add(size));
+    let threads = crate::parallel::threads();
+    let batch_capacity = runs_per_wave(plan, total, threads);
 
     // One dictionary runs through solid members, so none can be stored
     // instead once its packed bytes have gone out.
     let allowance = resources.allowance();
     if plan.solid {
+        // The planner names shortest-path members only in a chain whose
+        // plan has a shortest path.
+        let shortest = by_shortest_path
+            .contains(&true)
+            .then(|| plan.by_shortest_path())
+            .flatten()
+            .map(|plan| ShortestJobs {
+                batch_capacity: runs_per_wave(&plan, total, threads),
+                plan,
+                members: by_shortest_path,
+            });
         compress_solid_chain(
             sources,
             integrity,
             coding,
             run_filters,
+            shortest.as_ref(),
             batch_capacity,
             &allowance,
             consume,
@@ -1981,6 +2085,14 @@ fn compress_members_whole(
         ..
     } = *coding;
     let source_window = source_preparation_window(sources);
+    let shortest_plan = members
+        .iter()
+        .any(|member| member.by_shortest_path)
+        .then(|| plan.by_shortest_path())
+        .flatten();
+    let shortest_coding = shortest_plan
+        .as_ref()
+        .map(|plan| Coding { plan, ..*coding });
     let mut start = 0;
     while start < sources.len() {
         if advance.is_cancelled() || resources.is_cancelled() {
@@ -1988,11 +2100,11 @@ fn compress_members_whole(
         }
         let end_of_window = start.saturating_add(source_window).min(members.len());
         let members = &members[..end_of_window];
-        if let Execution::Blocks { run_filters, .. } = members[start].execution {
+        if let Some(kind) = runs_kind(&members[start]) {
             let end = runs_lookahead(members, integrity, start, straight);
             if members[start..end]
                 .iter()
-                .any(|member| runs_kind(member) != Some(run_filters))
+                .any(|member| runs_kind(member) != Some(kind))
             {
                 compress_lookahead(start..end, sources, integrity, coding, members, consume)?;
                 start = end;
@@ -2005,18 +2117,25 @@ fn compress_members_whole(
             let end = start
                 + members[start..]
                     .iter()
-                    .take_while(|member| runs_kind(member) == Some(run_filters))
+                    .take_while(|member| runs_kind(member) == Some(kind))
                     .count();
             let required = members[start..end]
                 .iter()
                 .map(|member| member.workspace)
                 .max()
                 .unwrap_or(0);
+            let RunsKind {
+                run_filters,
+                by_shortest_path,
+            } = kind;
             compress_fallback_members(
                 start,
                 &sources[start..end],
                 &integrity[start..end],
-                coding,
+                match &shortest_coding {
+                    Some(shortest_coding) if by_shortest_path => shortest_coding,
+                    _ => coding,
+                },
                 run_filters,
                 required,
                 consume,
@@ -2038,6 +2157,10 @@ fn compress_members_whole(
         let jobs = (start..end).collect();
         let allowance = resources.allowance();
         let completed = run_jobs(jobs, resources, advance, |index, progress| {
+            let plan = match &shortest_plan {
+                Some(shortest_plan) if members[index].by_shortest_path => shortest_plan,
+                _ => plan,
+            };
             compress_whole_member(
                 index,
                 &sources[index],
@@ -2098,7 +2221,15 @@ fn compress_lookahead(
 ) -> Result<()> {
     let first = window.start;
     let mut packed: Vec<_> = window.clone().map(|_| None).collect();
-    for wanted in [Some(true), Some(false), None] {
+    let kinds = [true, false].into_iter().flat_map(|run_filters| {
+        [false, true].map(|by_shortest_path| {
+            Some(RunsKind {
+                run_filters,
+                by_shortest_path,
+            })
+        })
+    });
+    for wanted in kinds.chain([None]) {
         let count = members[window.clone()]
             .iter()
             .filter(|member| runs_kind(member) == wanted)
@@ -2142,10 +2273,21 @@ fn compress_lookahead(
     Ok(())
 }
 
-/// Whether a member is coded in runs that search filters, in runs that do not, or whole.
-fn runs_kind(member: &MemberPlan) -> Option<bool> {
+/// How a member coded in runs is coded: in runs that search filters or in
+/// runs that do not, by its plan's parse or by the shortest path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunsKind {
+    run_filters: bool,
+    by_shortest_path: bool,
+}
+
+/// How a member is coded in runs, or `None` when it is coded whole.
+fn runs_kind(member: &MemberPlan) -> Option<RunsKind> {
     match member.execution {
-        Execution::Blocks { run_filters, .. } => Some(run_filters),
+        Execution::Blocks { run_filters, .. } => Some(RunsKind {
+            run_filters,
+            by_shortest_path: member.by_shortest_path,
+        }),
         Execution::WholeMember => None,
     }
 }
@@ -2312,6 +2454,8 @@ fn compress_fallback_members(
                 coding,
                 run_filters,
                 required,
+                // An independent member is coded by the plan it was given.
+                &[],
                 &mut |member, packing| {
                     let store = |input_size, packed_len| {
                         should_store_compressed_payload(
@@ -2594,13 +2738,27 @@ fn compress_independent_members(
     Ok(())
 }
 
+/// The members of a solid chain coded by the shortest path rather than the
+/// chain's lazy parse, and how: see [`members_by_shortest_path`].
+struct ShortestJobs<'a> {
+    plan: CompressPlan,
+    batch_capacity: usize,
+    members: &'a [bool],
+}
+
 /// One dictionary running through every member in order.
+///
+/// Where `shortest` names members, they are coded in jobs of their own with
+/// its plan, and the rest with `plan`: a job and its wave end where the next
+/// member is of the other kind, so each wave is all of one, and a tree is
+/// handed on only to a job of the same kind.
 #[allow(clippy::too_many_arguments)]
 fn compress_solid_chain(
     sources: &[EntrySource],
     integrity: &[Integrity],
     coding: &Coding<'_>,
     filter_runs: bool,
+    shortest: Option<&ShortestJobs<'_>>,
     batch_capacity: usize,
     allowance: &Allowance,
     consume: &mut ConsumePacked<'_>,
@@ -2624,6 +2782,25 @@ fn compress_solid_chain(
     // wave its first run is in ends with that run, and it opens after.
     let goes_straight = |stream: &MemberStream| {
         !stream.started && !stream.straight && straight(stream.member, stream.input_size)
+    };
+    let by_shortest_path = |member: usize| {
+        shortest.is_some_and(|shortest| shortest.members.get(member).copied().unwrap_or(false))
+    };
+    let plan_of = |by_shortest_path: bool| match shortest {
+        Some(shortest) if by_shortest_path => (&shortest.plan, shortest.batch_capacity),
+        _ => (plan, batch_capacity),
+    };
+    // Whether the chain's bytes from stream `next` on, if there are any,
+    // start with a member of `kind`. A stream is opened for each member in
+    // turn, so member `next` is `streams[next]` once opened.
+    let goes_on_as = |streams: &[MemberStream], next: usize, kind: bool| {
+        (next..sources.len())
+            .find(|&member| {
+                streams
+                    .get(member)
+                    .map_or(integrity[member].0 > 0, MemberStream::has_more)
+            })
+            .is_none_or(|member| by_shortest_path(member) == kind)
     };
     let mut remaining = 0u64;
     let mut placed = 0u64;
@@ -2658,13 +2835,23 @@ fn compress_solid_chain(
             None => (BlockWave::default(), None),
         };
         let mut hands_on = false;
+        while next < streams.len() && !streams[next].has_more() {
+            next += 1;
+        }
+        // The first job sets the wave's kind. The wave ends where a member of
+        // the other kind follows.
+        let kind = streams
+            .get(next)
+            .is_some_and(|stream| by_shortest_path(stream.member));
+        let (plan, batch_capacity) = plan_of(kind);
+        let coding = &Coding { plan, ..*coding };
         let mut jobs = Vec::with_capacity(batch_capacity);
         let mut opens = false;
         while jobs.len() < batch_capacity && !opens {
             while next < streams.len() && !streams[next].has_more() {
                 next += 1;
             }
-            if next == streams.len() {
+            if next == streams.len() || !goes_on_as(&streams, next, kind) {
                 break;
             }
             let dictionary = plan.encode_options.max_match_distance as u64;
@@ -2713,6 +2900,9 @@ fn compress_solid_chain(
                 let Some(stream) = streams.get_mut(next) else {
                     break;
                 };
+                if by_shortest_path(stream.member) != kind {
+                    break;
+                }
                 opens |= goes_straight(stream);
                 let start = job.data().len();
                 let wanted = run_size(plan).saturating_sub(start);
@@ -2745,9 +2935,11 @@ fn compress_solid_chain(
             jobs.push(job);
         }
         // The next wave's first run can take the last one's tree, across a
-        // member's end too, since the stream runs on through it.
+        // member's end too, since the stream runs on through it, but not into
+        // a member of the other kind.
         if let Some(job) = jobs.last_mut() {
             if !opens
+                && goes_on_as(&streams, next, kind)
                 && next_solid_run_searches_tree(plan, placed, remaining)
                 && wave.hand_on(plan, placed, resources)
             {
@@ -3565,6 +3757,7 @@ mod tests {
             integrity,
             &Coding::spooled(plan, resources, advance, error_context),
             filter_runs,
+            None,
             batch_capacity,
             allowance,
             consume,
@@ -4069,6 +4262,7 @@ mod tests {
         let whole = |workspace| MemberPlan {
             execution: Execution::WholeMember,
             workspace,
+            by_shortest_path: false,
         };
         let members = [whole(60), whole(40), whole(1), whole(u64::MAX)];
         assert_eq!(whole_member_wave(&members, 0, 4, 100), (2, 100));
@@ -4084,6 +4278,7 @@ mod tests {
                 run_filters: false,
             },
             workspace: 10,
+            by_shortest_path: false,
         };
         assert_eq!(
             whole_member_wave(&[whole(0), fallback, whole(0)], 0, 4, 0),
@@ -6548,5 +6743,381 @@ mod incompressible_probe_tests {
         let mut started = started.into_inner().unwrap();
         started.sort_unstable();
         assert_eq!(started, [0, 1, 2, 3, 4]);
+    }
+
+    /// Level 3 parses each whole member from 2 KiB to 4 MiB by shortest path,
+    /// unless it is machine code of 128 KiB or less, and every other member
+    /// lazily, the same at any thread count, with the members fanned out or
+    /// not. A member of text longer than one filter search takes its lazy
+    /// runs, as a member longer than 4 MiB does at the default search; a
+    /// binary one is coded by shortest path, whole where that fits and in
+    /// runs where it does not.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn level_three_chooses_each_members_parse_alike_on_any_thread_count() {
+        const KIB: usize = 1024;
+        let dictionary = 256 * KIB;
+        let options = super::super::Rar50Settings::lazy_over_long_chains()
+            .encode_options(dictionary as u64)
+            .unwrap();
+        assert!(options.whole_member_shortest_path.is_some());
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let text = |len: usize, next: &mut dyn FnMut() -> u64| {
+            const WORDS: [&str; 12] = [
+                "member", "window", "the", "of", "archive", "and", "block", "length", "a",
+                "stream", "is", "table",
+            ];
+            let mut out = Vec::with_capacity(len + 16);
+            while out.len() < len {
+                let pick = next();
+                out.extend_from_slice(WORDS[pick as usize % WORDS.len()].as_bytes());
+                out.push(if pick.is_multiple_of(13) { b'\n' } else { b' ' });
+            }
+            out.truncate(len);
+            out
+        };
+        // Copies of a few kilobytes of noise, each a little changed: every
+        // byte value, as machine code has, and plenty to match.
+        let source: Vec<u8> = (0..4 * KIB).map(|_| next() as u8).collect();
+        let binary = |len: usize| {
+            let mut out = Vec::with_capacity(len + source.len());
+            let mut copy = 0u8;
+            while out.len() < len {
+                let start = out.len();
+                out.extend_from_slice(&source);
+                for byte in out[start..].iter_mut().step_by(97) {
+                    *byte = byte.wrapping_add(copy | 1);
+                }
+                copy = copy.wrapping_add(1);
+            }
+            out.truncate(len);
+            out
+        };
+        let members = [
+            (text(1500, &mut next), false),
+            (text(2049, &mut next), true),
+            (text(40 * KIB, &mut next), true),
+            (binary(48 * KIB), false),
+            (binary(160 * KIB), true),
+            // Longer than the search below: text is coded in runs, and
+            // binary kept whole.
+            (text(288 * KIB, &mut next), false),
+            (binary(320 * KIB), true),
+        ];
+        let sources: Vec<EntrySource> = members
+            .iter()
+            .map(|(data, _)| EntrySource::from_bytes(data.clone()))
+            .collect();
+        let plan = CompressPlan {
+            algorithm_version: 0,
+            encode_options: options,
+            dictionary_size: dictionary as u64,
+            block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+            solid: false,
+            method: 3,
+            filter_policy: FilterPolicy::Auto,
+            candidates: vec![options],
+            blake2sp: true,
+        };
+        let scratch = crate::scratch::case("level-three-parse-threads");
+        let code_with = |sources: &[EntrySource],
+                         plan: &CompressPlan,
+                         threads: usize,
+                         limit: Option<u64>|
+         -> Vec<Vec<u8>> {
+            crate::parallel::private_pool(threads).install(|| {
+                super::super::plan::with_filter_search_bytes(256 * KIB, || {
+                    let mut resources = WriterResources::default().with_temp_dir(&*scratch);
+                    if let Some(limit) = limit {
+                        resources = resources.with_memory_limit(limit);
+                    }
+                    let mut coded =
+                        compress_members_reporting(sources, plan.clone(), &resources, &|_| true)
+                            .unwrap();
+                    let packed = coded
+                        .iter_mut()
+                        .map(|member| {
+                            let mut packed = Vec::new();
+                            member
+                                .packed
+                                .copy_to(&mut packed, &WriterResources::default())
+                                .unwrap();
+                            packed
+                        })
+                        .collect();
+                    drop(coded);
+                    assert_eq!(resources.workspace_in_use(), 0);
+                    packed
+                })
+            })
+        };
+        let code = |threads: usize| code_with(&sources, &plan, threads, None);
+        let one = code(1);
+        let lazy = options.with_whole_member_shortest_path(None);
+        let shortest = lazy
+            .with_optimal_parse(true)
+            .with_long_chains(false)
+            .with_nice_match_length(32);
+        for ((data, by_shortest_path), packed) in members.iter().zip(&one) {
+            let parse = if *by_shortest_path { shortest } else { lazy };
+            let expected =
+                crate::codec::rar50::encode_lz_member_with_options(data, 0, parse).unwrap();
+            assert!(
+                *packed == expected,
+                "{} bytes, by shortest path: {by_shortest_path}",
+                data.len()
+            );
+            let other = if *by_shortest_path { lazy } else { shortest };
+            let other = crate::codec::rar50::encode_lz_member_with_options(data, 0, other).unwrap();
+            assert!(
+                *packed != other,
+                "{} bytes parse alike either way",
+                data.len()
+            );
+        }
+        for threads in [2, 8] {
+            assert!(code(threads) == one, "{threads} threads changed a member");
+        }
+
+        // Where a binary member longer than 4 MiB, which the codec leaves to
+        // the writer, does not fit whole by shortest path, it is coded in
+        // runs by shortest path, as that parse's plan codes it.
+        let shortest_plan = plan.by_shortest_path().unwrap();
+        let lazy_plan = CompressPlan {
+            encode_options: lazy,
+            candidates: vec![lazy],
+            ..plan.clone()
+        };
+        let (text, binary) = (&members[5].0, &binary(4096 * KIB + 1));
+        let tight = super::super::plan::with_filter_search_bytes(256 * KIB, || {
+            super::super::plan::whole_member_routing_workspace(binary.len() as u64, &shortest_plan)
+                - 1
+        });
+        assert!(
+            super::super::plan::whole_member_routing_workspace(text.len() as u64, &plan) <= tight
+        );
+        let pair = [
+            EntrySource::from_bytes(text.clone()),
+            EntrySource::from_bytes(binary.clone()),
+        ];
+        let packed = code_with(&pair, &plan, 1, Some(tight));
+        let alone = |plan: &CompressPlan, source: &EntrySource| {
+            code_with(std::slice::from_ref(source), plan, 1, Some(tight)).remove(0)
+        };
+        assert!(packed[0] == alone(&lazy_plan, &pair[0]));
+        assert!(packed[1] == alone(&shortest_plan, &pair[1]));
+        assert!(packed[1] != alone(&lazy_plan, &pair[1]));
+        assert!(
+            code_with(&pair, &plan, 8, Some(tight)) == packed,
+            "8 threads"
+        );
+    }
+
+    /// A solid chain with lazy settings over long chains that keep the
+    /// whole-member shortest path codes its members that are longer than
+    /// one filter search and do not read as text by shortest path, in jobs of
+    /// their own, and the rest lazily, the same at any thread count: a chain
+    /// of binaries as the shortest path's plan codes it, and a chain of text
+    /// as the lazy parse's does. Where the budget cannot hold the shortest
+    /// path's jobs, the chain is coded lazily rather than refused.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_solid_chain_codes_its_binaries_by_shortest_path_alike_on_any_thread_count() {
+        const KIB: usize = 1024;
+        let dictionary = 256 * KIB;
+        let options = super::super::Rar50Settings::lazy_over_long_chains()
+            .encode_options(dictionary as u64)
+            .unwrap();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Pieces of a few kilobytes of every byte value, at random offsets and
+        // lengths, between random bytes: as machine code has, plenty to match,
+        // and many ways to do it.
+        let noise: Vec<u8> = (0..4 * KIB).map(|_| next() as u8).collect();
+        let mut binary = |len: usize| {
+            let mut out = Vec::with_capacity(len + 512);
+            while out.len() < len {
+                let pick = next() as usize;
+                let at = pick % noise.len();
+                let take = (16 + (pick >> 16) % 300).min(noise.len() - at);
+                out.extend_from_slice(&noise[at..at + take]);
+                for _ in 0..(pick >> 32) % 4 {
+                    out.push(next() as u8);
+                }
+            }
+            out.truncate(len);
+            out
+        };
+        let (code, library) = (binary(320 * KIB), binary(400 * KIB));
+        // A binary that ends where a run does, before text.
+        let whole_runs = binary(2 * run_size_for_distance(dictionary));
+        const WORDS: [&str; 10] = [
+            "solid", "member", "the", "of", "stream", "and", "history", "a", "run", "window",
+        ];
+        let mut text = |len: usize| {
+            let mut out = Vec::with_capacity(len + 16);
+            while out.len() < len {
+                let pick = next();
+                out.extend_from_slice(WORDS[pick as usize % WORDS.len()].as_bytes());
+                out.push(if pick.is_multiple_of(11) { b'\n' } else { b' ' });
+            }
+            out.truncate(len);
+            out
+        };
+        let (first, second) = (text(300 * KIB), text(64 * KIB));
+        let tail = text(10 * KIB);
+        let plan = CompressPlan {
+            algorithm_version: 0,
+            encode_options: options,
+            dictionary_size: dictionary as u64,
+            block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+            solid: true,
+            method: 3,
+            filter_policy: FilterPolicy::Auto,
+            candidates: vec![options],
+            blake2sp: true,
+        };
+        let shortest_plan = plan.by_shortest_path().unwrap();
+        let lazy = options.with_whole_member_shortest_path(None);
+        let lazy_plan = CompressPlan {
+            encode_options: lazy,
+            candidates: vec![lazy],
+            ..plan.clone()
+        };
+        let scratch = crate::scratch::case("level-three-solid-parse-threads");
+        let code_with = |members: &[&Vec<u8>],
+                         plan: &CompressPlan,
+                         threads: usize,
+                         limit: Option<u64>|
+         -> Vec<u8> {
+            let sources: Vec<EntrySource> = members
+                .iter()
+                .map(|data| EntrySource::from_bytes((*data).clone()))
+                .collect();
+            crate::parallel::private_pool(threads).install(|| {
+                super::super::plan::with_filter_search_bytes(256 * KIB, || {
+                    let mut resources = WriterResources::default().with_temp_dir(&*scratch);
+                    if let Some(limit) = limit {
+                        resources = resources.with_memory_limit(limit);
+                    }
+                    let mut coded =
+                        compress_members_reporting(&sources, plan.clone(), &resources, &|_| true)
+                            .unwrap();
+                    let mut packed = Vec::new();
+                    for member in coded.iter_mut() {
+                        member
+                            .packed
+                            .copy_to(&mut packed, &WriterResources::default())
+                            .unwrap();
+                    }
+                    drop(coded);
+                    assert_eq!(resources.workspace_in_use(), 0);
+                    packed
+                })
+            })
+        };
+        let empty = Vec::new();
+        let chain = [&first, &code, &empty, &second, &library, &tail];
+        let one = code_with(&chain, &plan, 1, None);
+        for threads in [2, 3, 8] {
+            assert!(
+                code_with(&chain, &plan, threads, None) == one,
+                "{threads} threads"
+            );
+        }
+        assert!(one != code_with(&chain, &lazy_plan, 1, None));
+        let turn = [&whole_runs, &second, &code];
+        assert!(code_with(&turn, &plan, 1, None) == code_with(&turn, &plan, 8, None));
+        let binaries = [&code, &library];
+        let by_shortest_path = code_with(&binaries, &shortest_plan, 1, None);
+        for threads in [1, 8] {
+            assert!(code_with(&binaries, &plan, threads, None) == by_shortest_path);
+        }
+        assert!(by_shortest_path != code_with(&binaries, &lazy_plan, 1, None));
+        let texts = [&first, &second, &tail];
+        assert!(code_with(&texts, &plan, 8, None) == code_with(&texts, &lazy_plan, 8, None));
+
+        // A budget that holds the lazy jobs but not the shortest path's.
+        let sizes = || chain.iter().map(|data| data.len() as u64);
+        let kinds = [false, true, false, false, true, false];
+        let workspace = |by_shortest_path: &(dyn Fn(usize) -> bool + Sync), limit: u64| {
+            super::super::plan::with_filter_search_bytes(256 * KIB, || {
+                match ExecutionPlan::choosing(
+                    &plan,
+                    sizes(),
+                    by_shortest_path,
+                    &WriterResources::new(limit),
+                )
+                .unwrap()
+                {
+                    ExecutionPlan::Blocks {
+                        workspace,
+                        by_shortest_path,
+                        ..
+                    } => (workspace, by_shortest_path),
+                    _ => panic!("a solid chain is coded in blocks"),
+                }
+            })
+        };
+        let (both, chosen) = workspace(&|index| kinds[index], u64::MAX / 4);
+        let (lazy_only, _) = workspace(&|_| false, u64::MAX / 4);
+        assert!(chosen && both > lazy_only, "{both} {lazy_only}");
+        let tight = both - 1;
+        assert_eq!(workspace(&|index| kinds[index], tight), (lazy_only, false));
+        assert!(
+            code_with(&chain, &plan, 2, Some(tight))
+                == code_with(&chain, &lazy_plan, 2, Some(tight))
+        );
+    }
+
+    /// A member is read in every fourth of its probe samples, or whole when
+    /// it is too short to sample, and reads as text while fewer than one byte
+    /// in a hundred of what is read is a control byte.
+    #[test]
+    fn a_member_reads_as_text_from_its_samples() {
+        const KIB: usize = 1024;
+        let text: Vec<u8> = b"the member\tof the archive\r\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(2048 * KIB)
+            .collect();
+        let read = |data: &[u8]| {
+            samples_read_as_text(&mut std::io::Cursor::new(data), data.len() as u64).unwrap()
+        };
+        assert!(read(&text));
+        let ranges: Vec<_> = crate::incompressible::sample_ranges(text.len() as u64)
+            .unwrap()
+            .collect();
+        // Zeros outside the samples read are not counted; one sample of them
+        // is a quarter of what is read.
+        let mut zeros = text.clone();
+        zeros[..ranges[0].start as usize].fill(0);
+        zeros[ranges[3].start as usize..ranges[3].end as usize].fill(0);
+        assert!(read(&zeros));
+        zeros[ranges[4].start as usize..ranges[4].end as usize].fill(0);
+        assert!(!read(&zeros));
+        let mut short = text[..64 * KIB].to_vec();
+        short[..655].fill(0);
+        assert!(read(&short));
+        short[655] = 0;
+        assert!(!read(&short));
     }
 }

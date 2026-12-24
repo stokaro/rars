@@ -1,6 +1,6 @@
 //! A RAR 5 compression level the caller sets knob by knob.
 
-use crate::codec::rar50::{EncodeOptions, Rar50Screening};
+use crate::codec::rar50::{EncodeOptions, Rar50Screening, ShortestPath};
 use crate::error::{Error, Result};
 
 /// What the RAR 5 and RAR 7 writer does to compress, in place of a level of
@@ -201,6 +201,31 @@ impl Rar50Settings {
         self
     }
 
+    /// The shortest path a whole member takes instead of the lazy parse over
+    /// long chains, as `(nice_match_length, lazy_lookahead)`.
+    pub const fn whole_member_shortest_path(&self) -> Option<(usize, usize)> {
+        match self.encode.whole_member_shortest_path {
+            Some(path) => Some((path.nice_match_length, path.lazy_lookahead)),
+            None => None,
+        }
+    }
+
+    /// With long chains, parse a whole member of more than 2 KiB and at most
+    /// 4 MiB by shortest path where its samples say that does better, with
+    /// this nice match length and the lookahead its filter search screens
+    /// with. `None` parses every member lazily.
+    pub const fn with_whole_member_shortest_path(mut self, path: Option<(usize, usize)>) -> Self {
+        let path = match path {
+            Some((nice_match_length, lazy_lookahead)) => Some(ShortestPath {
+                nice_match_length,
+                lazy_lookahead,
+            }),
+            None => None,
+        };
+        self.encode = self.encode.with_whole_member_shortest_path(path);
+        self
+    }
+
     /// What the writer measures with where it does not code with these
     /// settings' parse, or `None` to measure as rars's levels do.
     pub const fn screening(&self) -> Option<Rar50Screening> {
@@ -224,6 +249,21 @@ impl Rar50Settings {
         Ok(self.encode.with_max_match_distance(distance))
     }
 
+    /// A lazy level over long chains that parses most whole members of 2 KiB
+    /// to 4 MiB by shortest path: what the tests of those mechanisms write.
+    #[cfg(test)]
+    pub(super) fn lazy_over_long_chains() -> Self {
+        Self::for_level(3)
+            .expect("level 3 has settings")
+            .with_shortest_path(false)
+            .with_lazy_lookahead(1)
+            .with_nice_match_length(128)
+            .with_parse_passes(1)
+            .with_tree_impatience(2)
+            .with_long_chains(true)
+            .with_whole_member_shortest_path(Some((32, 2)))
+    }
+
     /// Refuses settings the writer cannot honour for `target`.
     pub(super) fn validate(&self, target: crate::ArchiveVersion) -> Result<()> {
         if !(1..=5).contains(&self.method) {
@@ -239,5 +279,32 @@ impl Rar50Settings {
             ));
         }
         super::filter_policy::validate_dictionary_size(target, self.max_dictionary_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rar50Settings;
+
+    /// The shortest path a whole member takes is the parse the lazy
+    /// settings stand in for, even the lookahead of the lazy parse that
+    /// screens its filters.
+    #[test]
+    fn the_whole_member_shortest_path_is_the_parse_it_stands_in_for() {
+        for dictionary in [128 << 10, 4 << 20, 64 << 20] {
+            let lazy = Rar50Settings::lazy_over_long_chains()
+                .encode_options(dictionary)
+                .unwrap();
+            let before = Rar50Settings::lazy_over_long_chains()
+                .with_shortest_path(true)
+                .with_long_chains(false)
+                .with_whole_member_shortest_path(None)
+                .with_nice_match_length(32)
+                .with_lazy_lookahead(2)
+                .encode_options(dictionary)
+                .unwrap();
+            assert_eq!(lazy.shortest_path(), Some(before), "{dictionary}");
+            assert_eq!(lazy.lazy_lookahead, 1);
+        }
     }
 }
