@@ -3760,7 +3760,7 @@ fn repricing_against_the_first_pass_beats_the_flat_guess() {
         let mut total = 0;
         for token in tokens {
             match *token {
-                EncodeToken::Filter(_) => {}
+                EncodeToken::Filter(_) | EncodeToken::Literals { .. } => {}
                 EncodeToken::Literal(byte) => total += prices.literal(byte),
                 EncodeToken::Match { length, distance } => {
                     total += prices

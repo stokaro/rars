@@ -105,7 +105,7 @@ impl LongChainFinder {
     pub(super) fn bytes_for_window(window: usize, options: EncodeOptions) -> u64 {
         let links = finder_window(options, window);
         let short = if walks_rows(window, options) {
-            MatchRows::bytes()
+            MatchRows::<ROW_POSITIONS>::bytes()
         } else {
             Rar50MatchFinder::bytes_with_hash_bits(links, Rar50MatchFinder::HASH_BITS)
         };

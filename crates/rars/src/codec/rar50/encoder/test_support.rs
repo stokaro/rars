@@ -370,7 +370,9 @@ pub(super) fn token_stream_bits(
                 bits += prices.match_cost(&state, length, distance, distance_size)?;
                 state.remember(length, distance);
             }
-            EncodeToken::Filter(_) => unreachable!("filters are passed separately"),
+            EncodeToken::Filter(_) | EncodeToken::Literals { .. } => {
+                unreachable!("neither is passed")
+            }
         }
     }
     Ok(bits)

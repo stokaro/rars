@@ -190,6 +190,7 @@ fn every_setting_can_be_set() {
                 .with_filter_search(target.filter_search())
                 .with_match_candidates(target.match_candidates())
                 .with_greedy(target.greedy())
+                .with_sparse_rows(target.sparse_rows())
                 .with_short_matches(target.short_matches())
                 .with_lazy_matching(target.lazy_matching())
                 .with_lazy_lookahead(target.lazy_lookahead())
@@ -243,6 +244,33 @@ fn a_parse_without_short_matches_reads_back() {
     }
 }
 
+/// A greedy parse over sparse rows: what no level does. It takes over where
+/// a run reaches a mebibyte, and reads back.
+#[test]
+fn a_greedy_parse_over_sparse_rows_reads_back() {
+    let level = Rar50Settings::for_level(1).unwrap();
+    let sparse = level.with_sparse_rows(true);
+    for solid in [false, true] {
+        let plain = with_settings(ArchiveVersion::Rar50, solid, level);
+        assert!(with_settings(ArchiveVersion::Rar50, solid, sparse) == plain);
+    }
+    let long: Vec<u8> = members()[0].1.repeat(6);
+    let write = |settings: Rar50Settings| {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).rar50_settings(settings);
+        builder
+            .add_bytes(b"long.txt".to_vec(), long.clone(), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap()
+    };
+    let bytes = write(sparse);
+    assert!(bytes != write(level));
+    let archive = ArchiveReader::read_owned(bytes).unwrap();
+    assert_eq!(
+        archive.read_member(b"long.txt", None).unwrap().unwrap(),
+        long
+    );
+}
+
 /// What this fork adds to a level's settings is a knob no level of the
 /// ladder turns on, so the ladder writes what upstream's writes.
 #[test]
@@ -250,6 +278,7 @@ fn no_level_turns_on_a_fork_knob() {
     for level in 1..=5 {
         let settings = Rar50Settings::for_level(level).unwrap();
         assert_eq!(settings.screening(), None, "level {level}");
+        assert!(!settings.sparse_rows(), "level {level}");
         assert!(settings.short_matches(), "level {level}");
         assert!(!settings.long_chains(), "level {level}");
         assert_eq!(settings.whole_member_shortest_path(), None, "level {level}");

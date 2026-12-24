@@ -214,6 +214,7 @@ fn replay(history: &[u8], tokens: &[EncodeToken]) -> Vec<u8> {
                     out.push(out[out.len() - distance]);
                 }
             }
+            EncodeToken::Literals { bytes, count } => out.extend_from_slice(&bytes[..count]),
             EncodeToken::Filter(_) => unreachable!("a parse writes no filters"),
         }
     }
@@ -378,6 +379,129 @@ fn a_member_linked_in_stretches_matches_back_into_the_one_before() {
             packed.len()
         );
     }
+}
+
+/// Records of a counter, a little noise and a name: matches of all lengths,
+/// and bytes without any.
+fn records(count: u32) -> Vec<u8> {
+    let spare = noise(11, count as usize, 256);
+    let mut data = Vec::new();
+    for (index, byte) in (0..count).zip(spare) {
+        data.extend_from_slice(&(index.wrapping_mul(2_654_435_761) >> 21).to_le_bytes());
+        data.push(byte);
+        data.extend_from_slice([&b"left "[..], b"right ", b"up\n"][index as usize % 3]);
+    }
+    data
+}
+
+#[test]
+fn only_a_window_of_a_mebibyte_is_parsed_over_sparse_rows() {
+    let options = EncodeOptions::new(4)
+        .with_greedy(true)
+        .with_max_match_distance(1 << 20);
+    let sparse = options.with_sparse_rows(true);
+    let data = records(110_000);
+    let decode = |packed: &[u8], len: usize| {
+        Unpack50Decoder::new()
+            .decode_member(packed, 0, len, false, DecodeMode::Lz)
+            .unwrap()
+    };
+    for (len, other) in [((1 << 20) - 1, false), (1 << 20, true)] {
+        let data = &data[..len];
+        let with = encode_lz_member_with_options(data, 0, sparse).unwrap();
+        let without = encode_lz_member_with_options(data, 0, options).unwrap();
+        assert_eq!(with != without, other, "{len} bytes");
+        assert!(decode(&with, len) == data, "{len} bytes");
+    }
+    // Rows hold too few positions for more candidates, and the lazy parse
+    // needs them all.
+    for options in [
+        EncodeOptions::new(5).with_greedy(true),
+        options.with_lazy_matching(true),
+    ] {
+        assert!(!searches_sparse_rows(
+            1 << 20,
+            options.with_sparse_rows(true)
+        ));
+    }
+}
+
+#[test]
+fn few_short_matches_are_given_up_only_where_that_is_shorter() {
+    let allowance = Allowance::default();
+    let bits = |tokens: &[PackedToken]| {
+        let tokens = tokens.iter().copied().map(PackedToken::decode);
+        stream_lengths_and_bits(tokens, &[], DISTANCE_TABLE_SIZE_50, &allowance)
+            .unwrap()
+            .1
+    };
+    let give_up = |block: &[u8], tokens: &[EncodeToken]| {
+        let packed: Vec<PackedToken> = tokens.iter().copied().map(PackedToken::from).collect();
+        let mut kept = packed.clone();
+        give_up_few_short_matches(block, &mut kept, DISTANCE_TABLE_SIZE_50, &allowance).unwrap();
+        let gone = packed.iter().filter(|token| token.is_short_match()).count()
+            - kept.iter().filter(|token| token.is_short_match()).count();
+        assert!(bits(&kept) <= bits(&packed));
+        let after: Vec<EncodeToken> = kept.iter().map(|token| token.decode()).collect();
+        assert!(replay(&[], &after) == block);
+        gone
+    };
+    // Noise of four bits a byte with one short match in it, at the distance
+    // of a longer one: rare codes cost more than two bytes of it.
+    let far = 300_000;
+    let mut tokens: Vec<EncodeToken> = noise(3, far + 40_000, 16)
+        .into_iter()
+        .map(EncodeToken::Literal)
+        .collect();
+    for (at, length) in [(far + 100, 5), (far + 101, 2)] {
+        tokens[at] = EncodeToken::Match {
+            length,
+            distance: far,
+        };
+    }
+    assert_eq!(give_up(&replay(&[], &tokens), &tokens), 1);
+    // Many short matches save more than their codes cost.
+    let pairs: Vec<u8> = noise(9, 8_000, 256)
+        .iter()
+        .flat_map(|&byte| [byte, byte ^ 0x55, byte, byte ^ 0x55])
+        .collect();
+    let tokens: Vec<EncodeToken> = pairs
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|four| {
+            [
+                EncodeToken::Literal(four[0]),
+                EncodeToken::Literal(four[1]),
+                EncodeToken::Match {
+                    length: 2,
+                    distance: 2,
+                },
+            ]
+        })
+        .collect();
+    assert_eq!(give_up(&pairs, &tokens), 0);
+}
+
+/// A four-byte match that repeats a distance too far for its length to name
+/// goes with the short match that brought the distance.
+#[test]
+fn a_match_left_without_its_distance_is_given_up_too() {
+    let block = [7u8; 64];
+    let packed = |length, distance| PackedToken::from(EncodeToken::Match { length, distance });
+    let mut giving_up = GivingUp::default();
+    for (token, stays) in [
+        (packed(3, 0x1000), false),
+        // Four bytes cannot name a distance past 256 KiB on their own.
+        (packed(4, 0x50000), false),
+        (packed(5, 0x50000), true),
+        (packed(4, 0x50000), true),
+        (packed(2, 0x50000), false),
+    ] {
+        let after = giving_up.next(&block, token, DISTANCE_TABLE_SIZE_50);
+        assert_eq!(after.0 == token.0, stays, "{:?}", token.decode());
+    }
+    assert_eq!(giving_up.at, 3 + 4 + 5 + 4 + 2);
 }
 
 #[test]

@@ -546,6 +546,13 @@ pub struct EncodeOptions {
     /// without looking ahead. The fastest parse there is. Lazy matching and
     /// the optimal parse each take precedence over it.
     pub greedy: bool,
+    /// Let the greedy parse of a window of a mebibyte or more search rows of
+    /// its newest positions ([`crate::codec::match_rows`]) and leave most
+    /// positions it steps over out of them: all but the first
+    /// [`INSERTED_PER_MATCH`] of a match, and all it does not search. Its
+    /// matches under four bytes go back to literals in a block that has few
+    /// of them, where that is shorter. The other parses ignore it.
+    pub sparse_rows: bool,
     /// Whether parses take matches under four bytes: the greedy and lazy ones
     /// unpriced, where they find none longer, and the optimal one where its
     /// prices favor them, in every pass but one at guessed prices. The lazy
@@ -637,6 +644,7 @@ impl EncodeOptions {
             nice_match_length: NICE_MATCH_LENGTH,
             parse_passes: OPTIMAL_PARSE_PASSES,
             greedy: false,
+            sparse_rows: false,
             short_matches: true,
             tree_impatience: 0,
             long_chains: false,
@@ -703,6 +711,11 @@ impl EncodeOptions {
 
     pub const fn with_screening(mut self, screening: Option<Rar50Screening>) -> Self {
         self.screening = screening;
+        self
+    }
+
+    pub const fn with_sparse_rows(mut self, enabled: bool) -> Self {
+        self.sparse_rows = enabled;
         self
     }
 
@@ -1711,6 +1724,7 @@ fn code_blocks<R: std::ops::Deref<Target = [EncodeFilter]> + Send>(
             match &mut shared {
                 SharedMemberSearch::Optimal(collector) => MemberSearch::Optimal(collector),
                 SharedMemberSearch::Rows(rows) => MemberSearch::Rows(rows),
+                SharedMemberSearch::SparseRows(rows) => MemberSearch::SparseRows(rows),
                 SharedMemberSearch::Long(finder) => MemberSearch::Long(finder),
                 SharedMemberSearch::Lazy(_) => unreachable!("coded over links above"),
             },
@@ -2023,7 +2037,9 @@ pub(crate) fn lazy_parse_workspace(options: EncodeOptions, window: usize, block:
 /// What a parse of a window of `window` bytes holds where it searches rows.
 fn rows_bytes(options: EncodeOptions, window: usize) -> u64 {
     if searches_rows(window, options) {
-        MatchRows::bytes()
+        MatchRows::<ROW_POSITIONS>::bytes()
+    } else if searches_sparse_rows(window, options) {
+        MatchRows::<SPARSE_ROW_POSITIONS>::bytes()
     } else {
         0
     }
@@ -2152,6 +2168,8 @@ enum MemberSearch<'a> {
     Lazy(&'a ChainLinks),
     /// The member's rows, which the parse fills block by block.
     Rows(&'a mut MatchRows),
+    /// The same, filled sparsely by the greedy parse.
+    SparseRows(&'a mut MatchRows<SPARSE_ROW_POSITIONS>),
     /// The member's chains of long and short keys, filled the same way.
     Long(&'a mut LongChainFinder),
     /// The member's match collector, which the optimal parse feeds block by
@@ -2256,6 +2274,8 @@ enum SharedMemberSearch {
     /// Over the whole window, where the run's group has linked it.
     Lazy(Option<std::sync::Arc<ChainLinks>>),
     Rows(MatchRows),
+    /// Rows a greedy parse fills sparsely.
+    SparseRows(MatchRows<SPARSE_ROW_POSITIONS>),
     Long(LongChainFinder),
     Optimal(OptimalCollector),
 }
@@ -2276,6 +2296,9 @@ impl SharedMemberSearch {
             )?)
         } else if options.walks_long_chains() {
             Self::Long(LongChainFinder::new(combined, start, options, allowance)?)
+        } else if searches_sparse_rows(parse_window(combined.len(), start, options), options) {
+            let from = start.saturating_sub(options.max_match_distance);
+            Self::SparseRows(MatchRows::new(combined, from, start, allowance)?)
         } else if searches_rows(combined.len(), options) && !(alone && crate::parallel::may_nest())
         {
             let from = start.saturating_sub(options.max_match_distance);
@@ -2295,9 +2318,35 @@ impl SharedMemberSearch {
 pub(crate) fn searches_rows(window: usize, options: EncodeOptions) -> bool {
     !options.optimal_parse
         && !options.walks_long_chains()
+        && !searches_sparse_rows(window, options)
         && options.max_match_candidates <= ROW_POSITIONS
         && (!options.lazy_matching || options.lazy_lookahead <= 2)
         && MatchRows::fit(window.min(options.max_match_distance))
+        && MatchRows::fit(window)
+}
+
+/// How many positions of a bucket a greedy parse over sparse rows can search.
+const SPARSE_ROW_POSITIONS: usize = 4;
+
+/// How many positions after a match's first a parse over sparse rows puts in.
+/// The rest of a long match is stepped over unhashed, which costs about a
+/// quarter of a percent on binaries and buys a tenth of the time.
+const INSERTED_PER_MATCH: usize = 16;
+
+/// What a parse from `start` in a window that ends at `end` can reach, with
+/// what it parses.
+pub(crate) fn parse_window(end: usize, start: usize, options: EncodeOptions) -> usize {
+    end - start.saturating_sub(options.max_match_distance)
+}
+
+/// Whether a parse of a window of `window` bytes, history and all, is the
+/// greedy one over sparse rows ([`EncodeOptions::sparse_rows`]). It finds
+/// other matches than over links, so what decides is the same for a run
+/// whatever codes it.
+pub(crate) fn searches_sparse_rows(window: usize, options: EncodeOptions) -> bool {
+    options.sparse_rows
+        && options.parses_greedily()
+        && (1..=SPARSE_ROW_POSITIONS).contains(&options.max_match_candidates)
         && MatchRows::fit(window)
 }
 
@@ -2830,15 +2879,19 @@ fn encode_lz_block_with_allowance(
         allowance,
     } = *coding;
     if !options.optimal_parse {
-        let tokens = lazy_tokens::<PackedToken>(
+        let sparse = matches!(search, MemberSearch::SparseRows(_));
+        let mut tokens = lazy_tokens::<PackedToken>(
             combined,
-            block,
+            block.clone(),
             search,
             options,
             distance_size,
             progress,
             allowance,
         )?;
+        if sparse {
+            give_up_few_short_matches(&combined[block], &mut tokens, distance_size, allowance)?;
+        }
         let (payload, payload_bits) = encode_token_payload(
             tokens.iter().copied().map(PackedToken::decode),
             initial_filters,
@@ -2885,6 +2938,79 @@ fn encode_lz_block_with_allowance(
         tokens.prepend(initial_filters.iter().copied().map(EncodeToken::Filter))?;
     }
     encode_token_block_with_allowance(tokens, algorithm_version, distance_size, is_last, allowance)
+}
+
+/// A block with one match under four bytes in fewer tokens than this may be
+/// shorter without any: they save a few bits each, and cost the block's
+/// tables their codes.
+const FEW_SHORT_MATCHES: usize = 128;
+
+/// Turns the matches under four bytes of a block that has few of them back
+/// into literals, where that takes fewer bits.
+fn give_up_few_short_matches(
+    block: &[u8],
+    tokens: &mut [PackedToken],
+    distance_size: usize,
+    allowance: &Allowance,
+) -> Result<()> {
+    let short = tokens.iter().filter(|token| token.is_short_match()).count();
+    if short == 0 || short * FEW_SHORT_MATCHES >= tokens.len() {
+        return Ok(());
+    }
+    let bits = |tokens: &mut dyn Iterator<Item = PackedToken>| {
+        stream_lengths_and_bits(
+            tokens.map(PackedToken::decode),
+            &[],
+            distance_size,
+            allowance,
+        )
+        .map(|(_, bits)| bits)
+    };
+    let with = bits(&mut tokens.iter().copied())?;
+    let mut giving_up = GivingUp::default();
+    let without = bits(
+        &mut tokens
+            .iter()
+            .map(|&token| giving_up.next(block, token, distance_size)),
+    )?;
+    if without <= with {
+        let mut giving_up = GivingUp::default();
+        for token in tokens {
+            *token = giving_up.next(block, *token, distance_size);
+        }
+    }
+    Ok(())
+}
+
+/// Walks a block's tokens, giving up the matches under four bytes.
+#[derive(Default)]
+struct GivingUp {
+    at: usize,
+    state: EncoderMatchState,
+}
+
+impl GivingUp {
+    /// What becomes of the next `token`. A four-byte match goes too where it
+    /// repeated the distance of one given up and is too short to name it.
+    fn next(&mut self, block: &[u8], token: PackedToken, distance_size: usize) -> PackedToken {
+        let EncodeToken::Match { length, distance } = token.decode() else {
+            self.at += 1;
+            return token;
+        };
+        let bytes = self.at..self.at + length;
+        self.at = bytes.end;
+        let gone = token.is_short_match()
+            || length == 4
+                && self
+                    .state
+                    .encode_match(length, distance, distance_size)
+                    .is_err();
+        if gone {
+            return PackedToken::literals(&block[bytes]);
+        }
+        self.state.remember(length, distance);
+        token
+    }
 }
 
 fn encode_token_block_with_allowance(
@@ -2941,6 +3067,12 @@ fn encode_token_payload(
             EncodeToken::Literal(byte) => {
                 let (code, len) = main_table.code_for_present_symbol(byte as usize);
                 writer.write_bits(code, len);
+            }
+            EncodeToken::Literals { bytes, count } => {
+                for &byte in &bytes[..count] {
+                    let (code, len) = main_table.code_for_present_symbol(usize::from(byte));
+                    writer.write_bits(code, len);
+                }
             }
             EncodeToken::Match { length, distance } => {
                 match state.encode_valid_match(length, distance, distance_size) {
@@ -3095,19 +3227,47 @@ impl Unpack50Encoder {
 enum EncodeToken {
     Filter(EncodeFilter),
     Literal(u8),
-    Match { length: usize, distance: usize },
+    Match {
+        length: usize,
+        distance: usize,
+    },
+    /// The first `count` of `bytes` as literals, for a short match given up.
+    Literals {
+        bytes: [u8; 4],
+        count: usize,
+    },
 }
 
 /// A packed token is a literal when its distance is zero. Match lengths need
 /// thirteen bits, leaving room for every distance the RAR 7 encoder accepts.
+/// The top bit is set where it is up to four literals, their count above them.
 #[derive(Clone, Copy)]
 struct PackedToken(u64);
 
 impl PackedToken {
     const LENGTH_BITS: u32 = MAX_ENCODER_MATCH_LENGTH.ilog2() + 1;
     const LENGTH_MASK: u64 = (1 << Self::LENGTH_BITS) - 1;
+    const LITERALS: u64 = 1 << 63;
+
+    /// At most four `bytes` as literals.
+    fn literals(bytes: &[u8]) -> Self {
+        let mut word = [0; 4];
+        word[..bytes.len()].copy_from_slice(bytes);
+        Self(Self::LITERALS | (bytes.len() as u64) << 32 | u64::from(u32::from_le_bytes(word)))
+    }
+
+    /// Whether this is a match of under four bytes.
+    fn is_short_match(self) -> bool {
+        self.0 & Self::LITERALS == 0 && self.0 > Self::LENGTH_MASK && self.0 & Self::LENGTH_MASK < 4
+    }
 
     fn decode(self) -> EncodeToken {
+        if self.0 & Self::LITERALS != 0 {
+            return EncodeToken::Literals {
+                bytes: (self.0 as u32).to_le_bytes(),
+                count: usize::from((self.0 >> 32) as u8),
+            };
+        }
         let distance = (self.0 >> Self::LENGTH_BITS) as usize;
         if distance == 0 {
             EncodeToken::Literal(self.0 as u8)
@@ -3130,6 +3290,7 @@ impl From<EncodeToken> for PackedToken {
                 Self(((distance as u64) << Self::LENGTH_BITS) | length as u64)
             }
             EncodeToken::Filter(_) => unreachable!("filters are stored separately"),
+            EncodeToken::Literals { bytes, count } => Self::literals(&bytes[..count]),
         }
     }
 }
@@ -3296,6 +3457,11 @@ fn stream_lengths_and_bits(
                 extra_bits += filter_record_bits(filter)?;
             }
             EncodeToken::Literal(byte) => main_frequencies[byte as usize] += 1,
+            EncodeToken::Literals { bytes, count } => {
+                for &byte in &bytes[..count] {
+                    main_frequencies[usize::from(byte)] += 1;
+                }
+            }
             EncodeToken::Match { length, distance } => {
                 match state.encode_match(length, distance, distance_size)? {
                     EncodedMatch::LastLengthRepeat => main_frequencies[257] += 1,
@@ -4689,6 +4855,17 @@ fn lazy_tokens<T: From<EncodeToken>>(
                 allowance,
             );
         }
+        MemberSearch::SparseRows(rows) => {
+            return tokens_among(
+                combined,
+                block,
+                &mut Sparse(rows),
+                options,
+                distance_size,
+                progress,
+                allowance,
+            );
+        }
         _ => {
             let reach = options.max_match_distance;
             let window = block.start.saturating_sub(reach)..block.end;
@@ -4725,6 +4902,11 @@ trait Candidates {
         reach: usize,
         offer: impl FnMut(usize) -> bool,
     );
+
+    /// Tells that the greedy parse goes on from `pos` to `next`: over a match,
+    /// or over bytes it leaves unsearched.
+    #[inline(always)]
+    fn step(&mut self, _input: &[u8], _pos: usize, _next: usize, _matched: bool) {}
 }
 
 impl Candidates for &ChainLinks {
@@ -4760,6 +4942,34 @@ impl Candidates for MatchRows {
         offer: impl FnMut(usize) -> bool,
     ) {
         MatchRows::walk(self, pos, word, most, reach, offer);
+    }
+}
+
+/// Rows that most of what the parse steps over is left out of.
+struct Sparse<'a>(&'a mut MatchRows<SPARSE_ROW_POSITIONS>);
+
+impl Candidates for Sparse<'_> {
+    #[inline(always)]
+    fn catch_up(&mut self, input: &[u8], pos: usize) {
+        self.0.catch_up(input, pos);
+    }
+
+    #[inline(always)]
+    fn walk(
+        &self,
+        pos: usize,
+        word: u32,
+        most: usize,
+        reach: usize,
+        offer: impl FnMut(usize) -> bool,
+    ) {
+        self.0.walk(pos, word, most, reach, offer);
+    }
+
+    #[inline(always)]
+    fn step(&mut self, input: &[u8], pos: usize, next: usize, matched: bool) {
+        let inserted = if matched { INSERTED_PER_MATCH } else { 0 };
+        self.0.step_over(input, pos + 1 + inserted, next);
     }
 }
 
@@ -4936,6 +5146,7 @@ fn greedy_tokens<T: From<EncodeToken>, C: Candidates>(
             }) if score > GREEDY_MIN_SCORE => {
                 tokens.push(T::from(EncodeToken::Match { length, distance }))?;
                 state.remember(length, distance);
+                candidates.step(combined, pos, pos + length, true);
                 pos += length;
                 misses = 0;
             }
@@ -4946,6 +5157,7 @@ fn greedy_tokens<T: From<EncodeToken>, C: Candidates>(
                     {
                         tokens.push(T::from(EncodeToken::Match { length, distance }))?;
                         state.remember(length, distance);
+                        candidates.step(combined, pos, pos + length, true);
                         pos += length;
                         misses += 1;
                         continue;
@@ -4956,6 +5168,7 @@ fn greedy_tokens<T: From<EncodeToken>, C: Candidates>(
                 for &byte in &combined[pos..pos + skipped] {
                     tokens.push(T::from(EncodeToken::Literal(byte)))?;
                 }
+                candidates.step(combined, pos, pos + skipped, false);
                 pos += skipped;
             }
         }

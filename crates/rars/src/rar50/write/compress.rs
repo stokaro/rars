@@ -525,10 +525,11 @@ fn share_group(
         SharedPackedIndex::finders_over(&window[index_start..], &chain_at, allowance)?
     }
     .into_iter();
-    let on_rows = on_rows
-        && bounds.iter().all(|&(start, end)| {
-            crate::codec::rar50::searches_rows(end - start.saturating_sub(dictionary), options)
-        });
+    let on_rows = bounds.iter().all(|&(start, end)| {
+        let window = crate::codec::rar50::parse_window(end, start, options);
+        crate::codec::rar50::searches_sparse_rows(window, options)
+            || on_rows && crate::codec::rar50::searches_rows(window, options)
+    });
     let links = if options.optimal_parse || on_rows || options.walks_long_chains() {
         None
     } else {
@@ -3513,6 +3514,12 @@ fn encode_shared_block_job(
         Some((cuts, records)) => (&cuts[..], Some(&records[..])),
         None => (&boundaries[..], solid_records.as_deref()),
     };
+    // Sparse rows find other matches than links, so a run is not to follow
+    // what the rest of its group searches.
+    let options = plan.encode_options;
+    let window_reached = crate::codec::rar50::parse_window(end, start, options);
+    let links =
+        links.filter(|_| !crate::codec::rar50::searches_sparse_rows(window_reached, options));
     let packed = match (coded, finder) {
         (Some(coded), _) => coded,
         (None, Some(finder)) => streaming_blocks_with_finder(
@@ -7119,5 +7126,92 @@ mod incompressible_probe_tests {
         assert!(read(&short));
         short[655] = 0;
         assert!(!read(&short));
+    }
+
+    /// Level 1's greedy parse over sparse rows finds other matches than over
+    /// links, so what a run searches has to follow from the run, and not from
+    /// how many threads or runs share its wave.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_greedy_parse_over_sparse_rows_codes_alike_on_any_thread_count() {
+        const KIB: usize = 1024;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut records = |len: usize| {
+            let mut out = Vec::with_capacity(len + 16);
+            while out.len() < len {
+                let pick = next();
+                out.extend_from_slice(&(pick as u32 % 5_000).to_le_bytes());
+                out.extend_from_slice([&b"left "[..], b"right ", b"up\n"][pick as usize % 3]);
+            }
+            out.truncate(len);
+            out
+        };
+        let members = [
+            records(2_400 * KIB),
+            records(40 * KIB),
+            records(1_024 * KIB),
+            records(1_300 * KIB),
+        ];
+        let options = EncodeOptions::new(4)
+            .with_greedy(true)
+            .with_max_match_distance(1_024 * KIB);
+        let sparse = options.with_sparse_rows(true);
+        let plan = |options: EncodeOptions, solid: bool| CompressPlan {
+            algorithm_version: 0,
+            encode_options: options,
+            dictionary_size: 1_024 * KIB as u64,
+            block_size: crate::codec::rar50::LZ_BLOCK_SIZE,
+            solid,
+            method: 1,
+            filter_policy: FilterPolicy::None,
+            candidates: vec![options],
+            blake2sp: true,
+        };
+        let sources: Vec<EntrySource> = members
+            .iter()
+            .map(|data| EntrySource::from_bytes(data.clone()))
+            .collect();
+        let scratch = crate::scratch::case("sparse-rows-threads");
+        let code = |plan: &CompressPlan, threads: usize| -> Vec<Vec<u8>> {
+            // Not a private pool: whole members open a window, which one must
+            // not.
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(|| {
+                let resources = WriterResources::default().with_temp_dir(&*scratch);
+                let mut coded =
+                    compress_members_reporting(&sources, plan.clone(), &resources, &|_| true)
+                        .unwrap();
+                coded
+                    .iter_mut()
+                    .map(|member| {
+                        let mut packed = Vec::new();
+                        member
+                            .packed
+                            .copy_to(&mut packed, &WriterResources::default())
+                            .unwrap();
+                        packed
+                    })
+                    .collect()
+            })
+        };
+        for solid in [false, true] {
+            let one = code(&plan(sparse, solid), 1);
+            assert!(one != code(&plan(options, solid), 1), "solid {solid}");
+            for threads in [2, 5, 8] {
+                assert!(
+                    code(&plan(sparse, solid), threads) == one,
+                    "{threads} threads, solid {solid}"
+                );
+            }
+        }
     }
 }

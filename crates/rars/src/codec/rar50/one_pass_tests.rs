@@ -59,7 +59,7 @@ fn model(mut bytes: Vec<u8>, tokens: &[EncodeToken]) -> Vec<u8> {
                     bytes.push(bytes[bytes.len() - distance]);
                 }
             }
-            EncodeToken::Filter(_) => unreachable!(),
+            EncodeToken::Filter(_) | EncodeToken::Literals { .. } => unreachable!(),
         }
     }
     bytes

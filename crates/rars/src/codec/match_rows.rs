@@ -38,12 +38,12 @@ const TAG_SHIFT: u32 = 32 - HASH_BITS - 4;
 /// position's four tag bits.
 const SLOT_POSITION: u32 = (1 << 28) - 1;
 
-type Row = [u32; ROW_POSITIONS];
-
+/// `POSITIONS` of each bucket. A search of fewer candidates needs no more, and
+/// narrower rows cost less to fill and stay in the cache.
 #[derive(Debug)]
-pub(crate) struct MatchRows {
+pub(crate) struct MatchRows<const POSITIONS: usize = ROW_POSITIONS> {
     /// Each bucket's newest slots, newest first.
-    rows: Buffer<Row>,
+    rows: Buffer<[u32; POSITIONS]>,
     /// The first position not put in.
     next: usize,
 }
@@ -54,7 +54,9 @@ impl MatchRows {
     pub(crate) fn fit(window: usize) -> bool {
         (LEAST_WINDOW..=SLOT_POSITION as usize).contains(&window)
     }
+}
 
+impl<const POSITIONS: usize> MatchRows<POSITIONS> {
     /// Rows for a parse of `input` from `start`, with what it reaches back
     /// to, from `from` on, put in.
     pub(crate) fn new(
@@ -66,7 +68,7 @@ impl MatchRows {
         debug_assert!(input.len() <= SLOT_POSITION as usize);
         // Zero is empty, so the rows are not touched until they are filled.
         let mut rows = Self {
-            rows: Buffer::filled(1 << HASH_BITS, [0; ROW_POSITIONS], allowance)?,
+            rows: Buffer::filled(1 << HASH_BITS, [0; POSITIONS], allowance)?,
             next: from,
         };
         rows.catch_up(input, start);
@@ -75,7 +77,7 @@ impl MatchRows {
 
     /// What [`Self::new`] allocates.
     pub(crate) const fn bytes() -> u64 {
-        (size_of::<Row>() as u64) << HASH_BITS
+        (size_of::<[u32; POSITIONS]>() as u64) << HASH_BITS
     }
 
     /// The bucket of the four bytes `word`, and their tag where a slot holds
@@ -101,9 +103,17 @@ impl MatchRows {
             };
             let (bucket, tag) = Self::key(u32::from_le_bytes(word.try_into().unwrap()));
             let row = &mut self.rows[bucket];
-            row.copy_within(..ROW_POSITIONS - 1, 1);
+            row.copy_within(..POSITIONS - 1, 1);
             row[0] = tag | (at as u32 + 1);
         }
+    }
+
+    /// Goes on to `next` with only the positions before `until` of those not
+    /// put in yet: the rest are never candidates.
+    #[inline(always)]
+    pub(crate) fn step_over(&mut self, input: &[u8], until: usize, next: usize) {
+        self.catch_up(input, until.min(next));
+        self.next = next;
     }
 
     /// Hands `offer` the distances from `pos`, whose four bytes are `word`,
@@ -133,7 +143,7 @@ impl MatchRows {
         &self,
         pos: usize,
         word: u32,
-    ) -> impl Iterator<Item = (usize, bool)> + use<> {
+    ) -> impl Iterator<Item = (usize, bool)> + use<POSITIONS> {
         let (bucket, tag) = Self::key(word);
         self.rows[bucket]
             .into_iter()
@@ -177,7 +187,7 @@ mod tests {
         for reach in [300, 5000, input.len()] {
             let allowance = Allowance::default();
             let links = ChainLinks::build(&input, 0..input.len(), reach, &allowance).unwrap();
-            let mut rows = MatchRows::new(&input, 0, 1000, &allowance).unwrap();
+            let mut rows = <MatchRows>::new(&input, 0, 1000, &allowance).unwrap();
             for pos in (1000..input.len() - 4).step_by(13) {
                 rows.catch_up(&input, pos);
                 let word = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap());
@@ -205,7 +215,7 @@ mod tests {
     #[test]
     fn a_position_in_its_own_row_is_not_offered() {
         let input = b"abcdabcdabcd".repeat(4);
-        let mut rows = MatchRows::new(&input, 0, 0, &Allowance::default()).unwrap();
+        let mut rows = <MatchRows>::new(&input, 0, 0, &Allowance::default()).unwrap();
         rows.catch_up(&input, 17);
         let word = u32::from_le_bytes(input[16..20].try_into().unwrap());
         let mut found = Vec::new();
@@ -217,12 +227,32 @@ mod tests {
     }
 
     #[test]
+    fn a_position_stepped_over_is_no_candidate() {
+        let input = b"abcdabcdabcdabcdabcd";
+        let mut rows = MatchRows::<4>::new(input, 0, 0, &Allowance::default()).unwrap();
+        rows.catch_up(input, 4);
+        rows.step_over(input, 5, 12);
+        rows.catch_up(input, 16);
+        let word = u32::from_le_bytes(input[16..20].try_into().unwrap());
+        let mut found = Vec::new();
+        rows.walk(16, word, 4, 16, |distance| {
+            found.push(distance);
+            false
+        });
+        // Not the one at 8, which is 8 before.
+        assert_eq!(found, [4, 12, 16]);
+    }
+
+    #[test]
     fn rows_are_charged_what_they_allocate() {
         let allowance = Allowance::limited(u64::MAX);
-        let rows = MatchRows::new(&[], 0, 0, &allowance).unwrap();
-        assert_eq!(allowance.used(), MatchRows::bytes());
+        let rows = MatchRows::<ROW_POSITIONS>::new(&[], 0, 0, &allowance).unwrap();
+        assert_eq!(allowance.used(), MatchRows::<ROW_POSITIONS>::bytes());
         drop(rows);
         let (links, _) = ChainLinks::bytes_for_window(LEAST_WINDOW);
-        assert!(MatchRows::bytes() <= links);
+        assert!(MatchRows::<ROW_POSITIONS>::bytes() <= links);
+        let narrow = MatchRows::<4>::new(&[], 0, 0, &allowance).unwrap();
+        assert_eq!(allowance.used(), MatchRows::<4>::bytes());
+        drop(narrow);
     }
 }

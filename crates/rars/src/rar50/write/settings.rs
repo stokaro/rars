@@ -116,6 +116,21 @@ impl Rar50Settings {
         self
     }
 
+    /// Whether the greedy parse searches rows it fills sparsely.
+    pub const fn sparse_rows(&self) -> bool {
+        self.encode.sparse_rows
+    }
+
+    /// Let the greedy parse search rows of the newest positions of each hash
+    /// bucket, up to four of them, and leave most of what it steps over out
+    /// of them. It is faster for it, and takes other matches. Members and
+    /// windows under a mebibyte are parsed as without it, and so is every
+    /// other parse. No level uses it.
+    pub const fn with_sparse_rows(mut self, enabled: bool) -> Self {
+        self.encode = self.encode.with_sparse_rows(enabled);
+        self
+    }
+
     /// Whether the parses take matches under four bytes.
     pub const fn short_matches(&self) -> bool {
         self.encode.short_matches
