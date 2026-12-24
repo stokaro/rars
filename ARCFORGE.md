@@ -69,6 +69,10 @@ One was added after the sync was finished, and sits on top of the branch:
 | --- | --- | --- | --- |
 | 0e7b3b3e | rar50: Price a single pass of the shortest path from a quick parse | stokaro/arcforge#1004 | not offered |
 
+After it comes a move inside `crates/rars-cli/src/cli.rs` that Clippy asks
+for since Rust 1.101. CI runs upstream's checks on the stable toolchain. A
+sync drops it once upstream has it.
+
 Three more commits belong to the branch: the CI workflow for it, this
 file, and "crates: Publish the library as arcforge-rars", which renames the
 package for crates.io. A sync puts the last two back at the end, the rename
